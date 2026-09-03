@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"github.com/telekom/multi-networkpolicy-nftables/pkg/controllers"
 	"strings"
 	"testing"
 
@@ -64,6 +65,25 @@ func TestPodPredicate_Update_NetworkStatusAnnotationChanged(t *testing.T) {
 
 	if !pred.Update(event.UpdateEvent{ObjectOld: oldPod, ObjectNew: newPod}) {
 		t.Fatal("expected network-status annotation change to pass")
+	}
+}
+
+func TestPodPredicate_Update_DefaultNetworkAnnotationChanged(t *testing.T) {
+	pred := PodPredicate()
+	oldPod := &corev1.Pod{
+		Status:     corev1.PodStatus{Phase: corev1.PodRunning},
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"a": "1"}},
+	}
+	newPod := &corev1.Pod{
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+		ObjectMeta: metav1.ObjectMeta{
+			Labels:      map[string]string{"a": "1"},
+			Annotations: map[string]string{controllers.DefaultNetworkAnnotation: "ns-a/net-a"},
+		},
+	}
+
+	if !pred.Update(event.UpdateEvent{ObjectOld: oldPod, ObjectNew: newPod}) {
+		t.Fatal("expected default-network annotation change to pass")
 	}
 }
 

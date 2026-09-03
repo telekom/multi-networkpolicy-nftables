@@ -90,6 +90,7 @@ Every log call of `cmd/` and `pkg/`, by level, with the meaning of its format ar
 | error | `failed to delete unhashable rule %q in chain %q: %v` | rule comment (policy name), chain, error | tenant-pii | tenant-user |
 | error | `failed to get pod info for %s/%s: %v` | pod namespace, pod name, error (can repeat network status with addresses) | customer-data | end-customer |
 | error | `failed to get pod network annotation: %v` | error (can repeat the network-status annotation with addresses) | customer-data | end-customer |
+| error | `failed to get pod(%s/%s) default network annotation: %v` | pod namespace, pod name, parse error (repeats the annotation value, a NetworkAttachmentDefinition name) | tenant-pii | tenant-user |
 | error | `failed to get pod(%s/%s) network status: %v` | pod namespace, pod name, error (can repeat addresses) | customer-data | end-customer |
 | error | `Health server exited with error: %v` | error | none | none |
 | error | `Health server shutdown error: %v` | error | none | none |
