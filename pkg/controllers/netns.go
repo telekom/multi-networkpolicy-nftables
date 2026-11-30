@@ -156,15 +156,16 @@ func parseInterfaceIPs(ips []string) []netip.Addr {
 }
 
 // NewPodInfoFromPod builds PodInfo for a pod using CRI and network definitions.
-// It leaves the pod's primary interface unpoliced.
+// It does not look up the pod's default network, so the primary interface is
+// only policed when its net-attach-def is also one of the pod's secondary
+// networks.
 func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.RuntimeServiceClient, hostname string, networkPlugins []string, netdefResolver NetDefResolver) (*PodInfo, error) {
 	return NewPodInfoFromPodWithDefaultNetwork(ctx, pod, criClient, hostname, networkPlugins, netdefResolver, nil)
 }
 
 // NewPodInfoFromPodWithDefaultNetwork is NewPodInfoFromPod with a resolver for
 // the net-attach-def behind the pod's primary interface
-// (DefaultNetworkAnnotation). A nil defaultNetResolver leaves that interface
-// unpoliced.
+// (DefaultNetworkAnnotation). A nil defaultNetResolver skips that lookup.
 func NewPodInfoFromPodWithDefaultNetwork(ctx context.Context, pod *corev1.Pod, criClient pb.RuntimeServiceClient, hostname string, networkPlugins []string, netdefResolver, defaultNetResolver NetDefResolver) (*PodInfo, error) {
 	var statuses []netdefv1.NetworkStatus
 	var netnsPath string
@@ -213,6 +214,11 @@ func NewPodInfoFromPodWithDefaultNetwork(ctx context.Context, pod *corev1.Pod, c
 				// Skip only the default network on error, so secondary networks
 				// stay enforced.
 				pluginType, err := defaultNetResolver.GetPluginType(ctx, namespacedName)
+				if ctx.Err() != nil {
+					// Not a verdict on the net-attach-def: retry instead of
+					// applying the pod without its primary interface.
+					return nil, fmt.Errorf("resolve plugin type for default network %s: %w", namespacedName, err)
+				}
 				if err != nil {
 					klog.Errorf("pod %s/%s: skipping default network %s: %v", pod.Namespace, pod.Name, namespacedName, err)
 				} else {

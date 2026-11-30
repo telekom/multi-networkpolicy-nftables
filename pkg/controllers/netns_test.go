@@ -271,6 +271,19 @@ func TestNewPodInfoFromPodDefaultNetwork(t *testing.T) {
 			wantIfaces: []InterfaceInfo{net1},
 		},
 		{
+			// As before the flag existed: the secondary network puts the
+			// net-attach-def into the plugin map, and eth0 matches it too.
+			name: "default network also requested as a secondary network, not enabled",
+			annotations: map[string]string{
+				DefaultNetworkAnnotation:      "ns-a/net-b",
+				"k8s.v1.cni.cncf.io/networks": "net-b",
+				"k8s.v1.cni.cncf.io/network-status": `[{"name":"ns-a/net-b","interface":"eth0","ips":["10.0.0.2"],"default":true},
+					{"name":"ns-a/net-b","interface":"net1","ips":["10.1.0.2"]}]`,
+			},
+			disabled:   true,
+			wantIfaces: []InterfaceInfo{eth0("ns-a/net-b"), net1},
+		},
+		{
 			name: "qualified default network only",
 			annotations: map[string]string{
 				DefaultNetworkAnnotation:            "ns-a/net-a",
@@ -366,6 +379,26 @@ func TestNewPodInfoFromPodDefaultNetwork(t *testing.T) {
 				t.Errorf("interfaces = %+v, want %+v", podInfo.Interfaces, tc.wantIfaces)
 			}
 		})
+	}
+}
+
+// TestNewPodInfoFromPodDefaultNetworkCanceled checks that a canceled lookup of
+// the default network fails the pod instead of dropping its eth0.
+func TestNewPodInfoFromPodDefaultNetworkCanceled(t *testing.T) {
+	t.Parallel()
+
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "ns-a", Annotations: map[string]string{
+			DefaultNetworkAnnotation:            "net-a",
+			"k8s.v1.cni.cncf.io/network-status": `[{"name":"kube-system/net-a","interface":"eth0","ips":["10.0.0.2"],"default":true}]`,
+		}},
+		Spec:   corev1.PodSpec{NodeName: "node-a"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := NewPodInfoFromPodWithDefaultNetwork(ctx, pod, nil, "node-a", []string{"macvlan"}, fakeNetDefs{}, fakeNetDefs{}); err == nil {
+		t.Fatal("NewPodInfoFromPodWithDefaultNetwork() error = nil, want the lookup error")
 	}
 }
 

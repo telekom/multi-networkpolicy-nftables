@@ -115,6 +115,9 @@ that interface. To police it, start the daemon with:
 
 The flag is off by default because it changes what existing policies isolate,
 see "Isolation covers `eth0`" below.
+Without the flag, the primary interface is only policed in one case, as in
+earlier versions: when the pod also lists the same net-attach-def in
+`k8s.v1.cni.cncf.io/networks`.
 
 The daemon uses the net-attach-def that Multus recorded for the primary
 interface in the pod's `k8s.v1.cni.cncf.io/network-status` annotation (the
