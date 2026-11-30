@@ -2537,6 +2537,11 @@ func TestBootstrapForwardFiltering(t *testing.T) {
 			if err := c.Flush(); err != nil {
 				t.Fatalf("Cannot flush %v", err)
 			}
+			// Like the first apply to a pod: cleanup must keep the jumps
+			// that look up pod_interfaces, which was created in the same batch.
+			if err := state.cleanup(); err != nil {
+				t.Fatalf("cleanup() failed: %v", err)
+			}
 
 			filterTable, err := c.ListTableOfFamily(FilterTableName, nftables.TableFamilyINet)
 			if err != nil {
@@ -2544,8 +2549,8 @@ func TestBootstrapForwardFiltering(t *testing.T) {
 			}
 			forwardChain, err := c.ListChain(filterTable, "forward")
 			if !tc.wantForward {
-				if err == nil && forwardChain != nil {
-					t.Fatalf("forward chain created although forward filtering is disabled")
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("c.ListChain(forward) error = %v, want %v", err, os.ErrNotExist)
 				}
 				if state.forward != nil {
 					t.Fatalf("nftState.forward = %v, want nil", state.forward)
