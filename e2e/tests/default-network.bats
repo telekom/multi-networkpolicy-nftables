@@ -2,9 +2,10 @@
 
 # Note:
 # These test cases cover pods whose primary network is a net-attach-def selected
-# with the Multus "v1.multus-cni.io/default-network" annotation. Such pods carry no
-# "k8s.v1.cni.cncf.io/networks" annotation, so the daemon has to pick the network up
-# from the default-network annotation, and the policed interface is eth0.
+# with the Multus "v1.multus-cni.io/default-network" annotation, given without a
+# namespace. Multus resolves it in kube-system, so the policy for eth0 uses
+# "kube-system/macvlan-defnet". The pods also have a secondary network (net1)
+# with its own policy, which must be enforced independently.
 
 setup_file() {
 	cd $BATS_TEST_DIRNAME
@@ -14,7 +15,12 @@ setup_file() {
 	ensure_daemonset_running
 	kubectl apply --wait --timeout=${kubewait_timeout} -f "${MANIFEST_FILE}"
 	kubectl -n test-default-network wait --for=condition=ready -l app=test-default-network pod --timeout=${kubewait_timeout}
+	# Precondition: Multus resolved the unqualified default network in kube-system.
+	kubectl -n test-default-network get pod pod-server \
+		-o jsonpath='{.metadata.annotations.k8s\.v1\.cni\.cncf\.io/network-status}' |
+		grep -q '"kube-system/macvlan-defnet"'
 	wait_for_nft_rules "test-default-network" "pod-server" "testnetwork-policy-defnet-1"
+	wait_for_nft_rules "test-default-network" "pod-server" "testnetwork-policy-defnet-2"
 }
 
 setup() {
@@ -26,27 +32,39 @@ teardown_file() {
 	teardown_file_common
 }
 
-@test "policy is applied to the default network interface" {
-	run kubectl -n test-default-network exec pod-server -- sh -c \
-		"nft list set inet multi-networkpolicy-filter pod_interfaces | grep -q 'eth0'"
+@test "both interfaces are policed" {
+	run kubectl -n test-default-network exec pod-server -- \
+		nft list set inet multi-networkpolicy-filter pod_interfaces
 	[ "$status" -eq "0" ]
+	echo "$output" | grep -q 'eth0'
+	echo "$output" | grep -q 'net1'
 }
 
 @test "rules are only generated for the policy target" {
-	run kubectl -n test-default-network exec pod-server -it -- sh -c "nft list ruleset | grep testnetwork-policy-defnet-1"
-	[ "$status" -eq "0" ]
-	run kubectl -n test-default-network exec pod-client-a -it -- sh -c "nft list ruleset | grep testnetwork-policy-defnet-1"
+	run kubectl -n test-default-network exec pod-client-a -- sh -c "nft list ruleset | grep testnetwork-policy-defnet"
 	[ "$status" -eq "1" ]
 }
 
-@test "allowed client reaches the server on the default network" {
+@test "default network: allowed client reaches the server" {
 	run retry_until_allow 30 kubectl -n test-default-network exec pod-client-a -- \
 		sh -c "echo x | nc -w 1 2.2.42.1 5555"
 	[ "$status" -eq "0" ]
 }
 
-@test "denied client is blocked on the default network" {
+@test "default network: denied client is blocked" {
 	run retry_until_deny 30 kubectl -n test-default-network exec pod-client-b -- \
 		sh -c "echo x | nc -w 1 2.2.42.1 5555"
+	[ "$status" -eq "0" ]
+}
+
+@test "secondary network: allowed client reaches the server" {
+	run retry_until_allow 30 kubectl -n test-default-network exec pod-client-b -- \
+		sh -c "echo x | nc -w 1 2.2.43.1 5555"
+	[ "$status" -eq "0" ]
+}
+
+@test "secondary network: denied client is blocked" {
+	run retry_until_deny 30 kubectl -n test-default-network exec pod-client-a -- \
+		sh -c "echo x | nc -w 1 2.2.43.1 5555"
 	[ "$status" -eq "0" ]
 }
