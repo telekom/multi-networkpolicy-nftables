@@ -1,0 +1,17 @@
+---
+# Denies all egress of pod-router. Applied by forward-filtering.bats on top of
+# forward-filtering.yml: a packet that the ingress policy allows on net1 must
+# still be dropped when it leaves on net2.
+apiVersion: k8s.cni.cncf.io/v1beta1
+kind: MultiNetworkPolicy
+metadata:
+  name: testnetwork-policy-forward-deny-egress
+  namespace: test-forward-filtering
+  annotations:
+    k8s.v1.cni.cncf.io/policy-for: default/macvlan1-forward,default/macvlan2-forward
+spec:
+  podSelector:
+    matchLabels:
+      name: pod-router
+  policyTypes:
+  - Egress

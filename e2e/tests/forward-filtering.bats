@@ -65,6 +65,16 @@ teardown_file() {
 	[ "$status" -eq "0" ]
 }
 
+@test "egress policy on the outbound interface applies after ingress allowed the packet" {
+	kubectl apply -f forward-filtering-deny-egress.yml
+	wait_for_nft_rules "test-forward-filtering" "pod-router" "testnetwork-policy-forward-deny-egress"
+
+	run retry_until_deny 30 kubectl -n test-forward-filtering exec pod-client-a -- \
+		sh -c "echo x | nc -w 1 ${server_net1} 5555"
+	kubectl delete --wait -f forward-filtering-deny-egress.yml
+	[ "$status" -eq "0" ]
+}
+
 @test "forwarded traffic is not filtered once forward filtering is disabled" {
 	disable_forward_filtering
 

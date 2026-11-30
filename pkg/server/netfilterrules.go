@@ -585,33 +585,39 @@ func bootstrapNetfilterRules(nft *nftables.Conn, cfg controllers.CommonRuleConfi
 	// Traffic that is forwarded through the pod netns (Kata l3forwarding) is
 	// classified by the same pod interface set as input/output: a packet entering
 	// the netns on a pod interface is pod ingress, a packet leaving the netns on a
-	// pod interface is pod egress. Ingress is evaluated first. A packet whose
-	// input and output interfaces are both pod interfaces passes both jumps, unless
-	// an accept in a common chain (conntrack, ICMP, --allow-src-prefix) ends the
-	// evaluation early.
+	// pod interface is pod egress. A packet whose input and output interfaces are
+	// both pod interfaces is checked against ingress first and egress second,
+	// unless an accept in a common chain (conntrack, ICMP, --allow-src-prefix)
+	// ends the evaluation early. The egress jump clears the match bits that an
+	// allowing ingress policy left in the mark; otherwise the mark checks in
+	// multi-egress would return before its drop.
 	if cfg.EnableForwardFiltering {
 		for _, jump := range []struct {
-			comment string
-			key     expr.MetaKey
-			target  *nftables.Chain
+			comment   string
+			key       expr.MetaKey
+			target    *nftables.Chain
+			clearMark bool
 		}{
-			{forwardIngressInterfaceFilterComment, expr.MetaKeyIIFNAME, nftState.ingressChain},
-			{forwardEgressInterfaceFilterComment, expr.MetaKeyOIFNAME, nftState.egressChain},
+			{forwardIngressInterfaceFilterComment, expr.MetaKeyIIFNAME, nftState.ingressChain, false},
+			{forwardEgressInterfaceFilterComment, expr.MetaKeyOIFNAME, nftState.egressChain, true},
 		} {
+			exprs := []expr.Any{
+				&expr.Meta{Key: jump.key, Register: 0x1},
+				&expr.Lookup{
+					SetName:        nftState.interfaceFilterSet.Name,
+					SetID:          nftState.interfaceFilterSet.ID,
+					SourceRegister: 0x1,
+				},
+			}
+			if jump.clearMark {
+				exprs = append(exprs, clearMatchMark()...)
+			}
+			exprs = append(exprs, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictJump, Chain: jump.target.Name})
 			if _, err := nftState.updateRule(&nftables.Rule{
 				Table:    nftState.filter,
 				Chain:    nftState.forward,
 				UserData: userDataComment(jump.comment),
-				Exprs: []expr.Any{
-					&expr.Meta{Key: jump.key, Register: 0x1},
-					&expr.Lookup{
-						SetName:        nftState.interfaceFilterSet.Name,
-						SetID:          nftState.interfaceFilterSet.ID,
-						SourceRegister: 0x1,
-					},
-					&expr.Counter{},
-					&expr.Verdict{Kind: expr.VerdictJump, Chain: jump.target.Name},
-				},
+				Exprs:    exprs,
 			}, nft.AddRule, false); err != nil {
 				return nftState, fmt.Errorf("failed to install rule: %w", err)
 			}
@@ -1321,20 +1327,25 @@ func (n *nftState) applyMarkReset(policyChainName string, policyChain *nftables.
 		Table:    n.filter,
 		Chain:    policyChain,
 		UserData: userDataComment(fmt.Sprintf("policy:%s, name:%s ingress:%d: reset", policyName, policyChainName, index)),
-		Exprs: []expr.Any{
-			&expr.Meta{Key: expr.MetaKeyMARK, Register: 0x1},
-			&expr.Bitwise{
-				SourceRegister: 0x1,
-				DestRegister:   0x1,
-				Len:            4,
-				Mask:           binaryutil.NativeEndian.PutUint32(^matchRuleMark), // 0xfffcffff
-				Xor:            binaryutil.NativeEndian.PutUint32(zeroRuleMark),
-			},
-			&expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: 0x1},
-			&expr.Counter{},
-		},
+		Exprs:    append(clearMatchMark(), &expr.Counter{}),
 	}, n.nft.AddRule, false)
 	return err
+}
+
+// clearMatchMark returns the expressions that clear the port and peer match
+// bits of the packet mark: meta mark set meta mark & 0xfffcffff.
+func clearMatchMark() []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyMARK, Register: 0x1},
+		&expr.Bitwise{
+			SourceRegister: 0x1,
+			DestRegister:   0x1,
+			Len:            4,
+			Mask:           binaryutil.NativeEndian.PutUint32(^matchRuleMark), // 0xfffcffff
+			Xor:            binaryutil.NativeEndian.PutUint32(zeroRuleMark),
+		},
+		&expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: 0x1},
+	}
 }
 
 // Check if we matched something and do a early return

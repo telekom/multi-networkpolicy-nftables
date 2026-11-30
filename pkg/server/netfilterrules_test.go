@@ -2572,13 +2572,15 @@ func TestBootstrapForwardFiltering(t *testing.T) {
 				t.Fatalf("c.GetRules(forward) failed: %v", err)
 			}
 			// Ingress must come first, see bootstrapNetfilterRules.
+			// The egress jump must clear the match mark that ingress left.
 			wantJumps := []struct {
-				comment string
-				metaKey expr.MetaKey
-				chain   string
+				comment   string
+				metaKey   expr.MetaKey
+				chain     string
+				clearMark bool
 			}{
-				{forwardIngressInterfaceFilterComment, expr.MetaKeyIIFNAME, ingressChain},
-				{forwardEgressInterfaceFilterComment, expr.MetaKeyOIFNAME, egressChain},
+				{forwardIngressInterfaceFilterComment, expr.MetaKeyIIFNAME, ingressChain, false},
+				{forwardEgressInterfaceFilterComment, expr.MetaKeyOIFNAME, egressChain, true},
 			}
 			if len(rules) != len(wantJumps) {
 				t.Fatalf("forward chain has %d rules, want %d", len(rules), len(wantJumps))
@@ -2599,6 +2601,13 @@ func TestBootstrapForwardFiltering(t *testing.T) {
 				verdict, ok := rule.Exprs[len(rule.Exprs)-1].(*expr.Verdict)
 				if !ok || verdict.Kind != expr.VerdictJump || verdict.Chain != want.chain {
 					t.Errorf("rule %q: last expr = %v, want jump to %q", want.comment, rule.Exprs[len(rule.Exprs)-1], want.chain)
+				}
+				setsMark := slices.ContainsFunc(rule.Exprs, func(e expr.Any) bool {
+					m, ok := e.(*expr.Meta)
+					return ok && m.Key == expr.MetaKeyMARK && m.SourceRegister
+				})
+				if setsMark != want.clearMark {
+					t.Errorf("rule %q: sets mark = %v, want %v", want.comment, setsMark, want.clearMark)
 				}
 			}
 		})
