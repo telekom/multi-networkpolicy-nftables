@@ -1,13 +1,14 @@
 package controller
 
 import (
-	"github.com/telekom/multi-networkpolicy-nftables/pkg/controllers"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	corev1 "k8s.io/api/core/v1"
 	klog "k8s.io/klog/v2"
+
+	"github.com/telekom/multi-networkpolicy-nftables/pkg/controllers"
 )
 
 const policyNetworkAnnotation = "k8s.v1.cni.cncf.io/policy-for"

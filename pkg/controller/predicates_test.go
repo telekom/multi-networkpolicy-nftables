@@ -2,7 +2,6 @@ package controller
 
 import (
 	"bytes"
-	"github.com/telekom/multi-networkpolicy-nftables/pkg/controllers"
 	"strings"
 	"testing"
 
@@ -11,6 +10,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	klog "k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+
+	"github.com/telekom/multi-networkpolicy-nftables/pkg/controllers"
 )
 
 func TestPodPredicate_Create(t *testing.T) {
