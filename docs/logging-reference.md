@@ -90,12 +90,12 @@ Every log call of `cmd/` and `pkg/`, by level, with the meaning of its format ar
 | error | `failed to delete unhashable rule %q in chain %q: %v` | rule comment (policy name), chain, error | tenant-pii | tenant-user |
 | error | `failed to get pod info for %s/%s: %v` | pod namespace, pod name, error (can repeat network status with addresses) | customer-data | end-customer |
 | error | `failed to get pod network annotation: %v` | error (can repeat the network-status annotation with addresses) | customer-data | end-customer |
-| error | `failed to get pod(%s/%s) default network annotation: %v` | pod namespace, pod name, parse error (repeats the annotation value, a NetworkAttachmentDefinition name) | tenant-pii | tenant-user |
 | error | `failed to get pod(%s/%s) network status: %v` | pod namespace, pod name, error (can repeat addresses) | customer-data | end-customer |
 | error | `Health server exited with error: %v` | error | none | none |
 | error | `Health server shutdown error: %v` | error | none | none |
 | error | `manager stopped during shutdown with error, running post-shutdown cleanup: %v` | error | none | none |
 | error | `manager stopped with error, skipping post-shutdown cleanup: %v` | error | none | none |
+| error | `pod %s/%s: skipping default network %s: %v` | pod namespace, pod name, NetworkAttachmentDefinition namespace/name, lookup error | tenant-pii | tenant-user |
 | warning | `failed to get key for rule %q in chain %q: %v — deleting as stale` | rule comment (policy name), chain, error | tenant-pii | tenant-user |
 | warning | `policy %s/%s has no %s annotation and is ignored` | policy namespace, policy name, annotation name | tenant-pii | tenant-user |
 | info | `cleanup: failed to connect to CRI: %v` | error | none | none |

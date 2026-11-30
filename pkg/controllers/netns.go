@@ -18,25 +18,31 @@ import (
 	"k8s.io/klog/v2"
 )
 
-// DefaultNetworkAnnotation is the Multus annotation that overrides a pod's
-// default (primary) network with a NetworkAttachmentDefinition. Pods using it
-// have no "k8s.v1.cni.cncf.io/networks" annotation, but their primary interface
-// is still backed by a net-attach-def and can therefore be policed.
+// DefaultNetworkAnnotation is the Multus annotation that replaces a pod's
+// default (primary) network with a NetworkAttachmentDefinition.
 const DefaultNetworkAnnotation = "v1.multus-cni.io/default-network"
 
-// parseDefaultNetworkAnnotation returns the network selection elements declared
-// via the Multus default-network annotation. It returns nil when the annotation
-// is absent.
-func parseDefaultNetworkAnnotation(pod *corev1.Pod) ([]*netdefv1.NetworkSelectionElement, error) {
-	annot, ok := pod.Annotations[DefaultNetworkAnnotation]
-	if !ok || strings.TrimSpace(annot) == "" {
-		return nil, nil
+// defaultNetworkAttachment returns the net-attach-def that Multus attached as
+// the pod's primary network for DefaultNetworkAnnotation. Multus resolves the
+// annotation itself (an unqualified name lives in its multusNamespace, not the
+// pod namespace) and records the result as the default network-status entry,
+// named "<namespace>/<name>"; see tryLoadK8sPodDefaultNetwork in multus-cni.
+func defaultNetworkAttachment(pod *corev1.Pod, statuses []netdefv1.NetworkStatus) (types.NamespacedName, bool) {
+	if _, ok := pod.Annotations[DefaultNetworkAnnotation]; !ok {
+		return types.NamespacedName{}, false
 	}
-	networks, err := netdefutils.ParseNetworkAnnotation(annot, pod.Namespace)
-	if err != nil {
-		return nil, fmt.Errorf("parse %s annotation %q: %w", DefaultNetworkAnnotation, annot, err)
+	for _, s := range statuses {
+		if !s.Default {
+			continue
+		}
+		// Only a net-attach-def delegate is recorded as "<namespace>/<name>".
+		namespace, name, ok := strings.Cut(s.Name, "/")
+		if !ok {
+			return types.NamespacedName{}, false
+		}
+		return types.NamespacedName{Namespace: namespace, Name: name}, true
 	}
-	return networks, nil
+	return types.NamespacedName{}, false
 }
 
 // GetPodNetNSPathWithContext resolves the pod network namespace path via CRI.
@@ -135,15 +141,6 @@ func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.Runtim
 				klog.Errorf("failed to get pod network annotation: %v", err)
 			}
 		}
-		// A pod may replace its primary network with a net-attach-def instead of
-		// (or in addition to) requesting secondary networks, so both annotations
-		// contribute to the set of networks this daemon can enforce policies on.
-		defaultNetworks, defErr := parseDefaultNetworkAnnotation(pod)
-		if defErr != nil {
-			klog.Errorf("failed to get pod(%s/%s) default network annotation: %v", pod.Namespace, pod.Name, defErr)
-		}
-		networks = append(defaultNetworks, networks...)
-
 		// parse networkStatus
 		statuses, err = netdefutils.GetNetworkStatus(pod)
 		if err != nil {
@@ -154,7 +151,7 @@ func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.Runtim
 
 		// netdefname -> plugin name map
 		networkPluginsMap := make(map[types.NamespacedName]string)
-		if len(networks) == 0 {
+		if networks == nil {
 			klog.V(8).Infof("%s/%s: NO NET", pod.Namespace, pod.Name)
 		} else {
 			klog.V(8).Infof("%s/%s: net: %v", pod.Namespace, pod.Name, networks)
@@ -174,6 +171,18 @@ func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.Runtim
 			}
 			klog.V(8).Infof("networkPlugins[%s], %v", namespacedName, pluginType)
 			networkPluginsMap[namespacedName] = pluginType
+		}
+		if namespacedName, ok := defaultNetworkAttachment(pod, statuses); ok {
+			if _, seen := networkPluginsMap[namespacedName]; !seen {
+				// Skip only the default network on error, so secondary networks
+				// stay enforced.
+				pluginType, err := netdefResolver.GetPluginType(ctx, namespacedName)
+				if err != nil {
+					klog.Errorf("pod %s/%s: skipping default network %s: %v", pod.Namespace, pod.Name, namespacedName, err)
+				} else {
+					networkPluginsMap[namespacedName] = pluginType
+				}
+			}
 		}
 		klog.V(6).Infof("netdef->pluginMap: %v", networkPluginsMap)
 

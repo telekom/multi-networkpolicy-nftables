@@ -5,14 +5,17 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	pb "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
@@ -217,85 +220,116 @@ func containerStatusWithInfo(info string) *pb.ContainerStatusResponse {
 	}
 }
 
+// fakeNetDefs resolves plugin types from a fixed set of net-attach-defs and
+// returns NotFound for any other name.
+type fakeNetDefs map[types.NamespacedName]string
+
+func (f fakeNetDefs) GetPluginType(_ context.Context, nn types.NamespacedName) (string, error) {
+	if t, ok := f[nn]; ok {
+		return t, nil
+	}
+	return "", apierrors.NewNotFound(schema.GroupResource{Group: "k8s.cni.cncf.io", Resource: "network-attachment-definitions"}, nn.String())
+}
+
 // TestNewPodInfoFromPodDefaultNetwork covers pods whose primary network is a
-// net-attach-def selected with the Multus default-network annotation. Such pods
-// have no "k8s.v1.cni.cncf.io/networks" annotation, but must still be policed.
+// net-attach-def selected with the Multus default-network annotation. The
+// network-status entries are written the way Multus writes them: always
+// "<namespace>/<name>", with an unqualified default-network name resolved in
+// the Multus namespace (kube-system), not the pod namespace.
 func TestNewPodInfoFromPodDefaultNetwork(t *testing.T) {
 	t.Parallel()
 
+	nads := fakeNetDefs{
+		{Namespace: "ns-a", Name: "net-a"}:              "macvlan",
+		{Namespace: "ns-a", Name: "net-b"}:              "macvlan",
+		{Namespace: "kube-system", Name: "net-a"}:       "macvlan",
+		{Namespace: "kube-system", Name: "calico-conf"}: "calico",
+	}
+	eth0 := func(name string) InterfaceInfo {
+		return InterfaceInfo{NetattachName: name, InterfaceName: "eth0", InterfaceType: "macvlan", IPs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}}
+	}
+	net1 := InterfaceInfo{NetattachName: "ns-a/net-b", InterfaceName: "net1", InterfaceType: "macvlan", IPs: []netip.Addr{netip.MustParseAddr("10.1.0.2")}}
+	status := func(defaultName string) string {
+		return `[{"name":"` + defaultName + `","interface":"eth0","ips":["10.0.0.2"],"default":true},
+			{"name":"ns-a/net-b","interface":"net1","ips":["10.1.0.2"]}]`
+	}
+
 	tests := []struct {
-		name          string
-		annotations   map[string]string
-		networkPlugin string
-		wantIfaces    []InterfaceInfo
+		name        string
+		annotations map[string]string
+		wantIfaces  []InterfaceInfo
 	}{
 		{
-			name: "default network only",
+			name: "qualified default network only",
 			annotations: map[string]string{
-				DefaultNetworkAnnotation: "ns-a/net-a",
-				"k8s.v1.cni.cncf.io/network-status": `[{
-					"name": "ns-a/net-a",
-					"interface": "eth0",
-					"ips": ["10.0.0.2"],
-					"default": true
-				}]`,
+				DefaultNetworkAnnotation:            "ns-a/net-a",
+				"k8s.v1.cni.cncf.io/network-status": `[{"name":"ns-a/net-a","interface":"eth0","ips":["10.0.0.2"],"default":true}]`,
 			},
-			networkPlugin: "macvlan",
-			wantIfaces: []InterfaceInfo{
-				{NetattachName: "ns-a/net-a", InterfaceName: "eth0", InterfaceType: "macvlan", IPs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
-			},
+			wantIfaces: []InterfaceInfo{eth0("ns-a/net-a")},
 		},
 		{
-			name: "default network without namespace defaults to pod namespace",
+			name: "unqualified default network resolves in the Multus namespace",
 			annotations: map[string]string{
-				DefaultNetworkAnnotation: "net-a",
-				"k8s.v1.cni.cncf.io/network-status": `[{
-					"name": "net-a",
-					"interface": "eth0",
-					"ips": ["10.0.0.2"],
-					"default": true
-				}]`,
+				DefaultNetworkAnnotation:            `[{"name":"net-a","ips":["10.0.0.2/24"]}]`,
+				"k8s.v1.cni.cncf.io/network-status": `[{"name":"kube-system/net-a","interface":"eth0","ips":["10.0.0.2"],"default":true}]`,
 			},
-			networkPlugin: "macvlan",
-			wantIfaces: []InterfaceInfo{
-				{NetattachName: "net-a", InterfaceName: "eth0", InterfaceType: "macvlan", IPs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
-			},
+			wantIfaces: []InterfaceInfo{eth0("kube-system/net-a")},
 		},
 		{
 			name: "default network combined with a secondary network",
 			annotations: map[string]string{
-				DefaultNetworkAnnotation:      "ns-a/net-a",
-				"k8s.v1.cni.cncf.io/networks": "net-b",
-				"k8s.v1.cni.cncf.io/network-status": `[{
-					"name": "ns-a/net-a",
-					"interface": "eth0",
-					"ips": ["10.0.0.2"],
-					"default": true
-				},{
-					"name": "net-b",
-					"interface": "net1",
-					"ips": ["10.1.0.2"]
-				}]`,
+				DefaultNetworkAnnotation:            "net-a",
+				"k8s.v1.cni.cncf.io/networks":       "net-b",
+				"k8s.v1.cni.cncf.io/network-status": status("kube-system/net-a"),
 			},
-			networkPlugin: "macvlan",
-			wantIfaces: []InterfaceInfo{
-				{NetattachName: "ns-a/net-a", InterfaceName: "eth0", InterfaceType: "macvlan", IPs: []netip.Addr{netip.MustParseAddr("10.0.0.2")}},
-				{NetattachName: "net-b", InterfaceName: "net1", InterfaceType: "macvlan", IPs: []netip.Addr{netip.MustParseAddr("10.1.0.2")}},
-			},
+			wantIfaces: []InterfaceInfo{eth0("kube-system/net-a"), net1},
 		},
 		{
-			name: "default network with a plugin type that is not configured",
+			// A failed default-network lookup must not cost the pod its
+			// secondary-network enforcement.
+			name: "missing default net-attach-def keeps the secondary network",
 			annotations: map[string]string{
-				DefaultNetworkAnnotation: "ns-a/net-a",
-				"k8s.v1.cni.cncf.io/network-status": `[{
-					"name": "ns-a/net-a",
-					"interface": "eth0",
-					"ips": ["10.0.0.2"],
-					"default": true
-				}]`,
+				DefaultNetworkAnnotation:            "missing",
+				"k8s.v1.cni.cncf.io/networks":       "net-b",
+				"k8s.v1.cni.cncf.io/network-status": status("kube-system/missing"),
 			},
-			networkPlugin: "bridge",
-			wantIfaces:    nil,
+			wantIfaces: []InterfaceInfo{net1},
+		},
+		{
+			name: "default network with an unconfigured plugin type keeps the secondary network",
+			annotations: map[string]string{
+				DefaultNetworkAnnotation:            "calico-conf",
+				"k8s.v1.cni.cncf.io/networks":       "net-b",
+				"k8s.v1.cni.cncf.io/network-status": status("kube-system/calico-conf"),
+			},
+			wantIfaces: []InterfaceInfo{net1},
+		},
+		{
+			name: "default network also requested as a secondary network",
+			annotations: map[string]string{
+				DefaultNetworkAnnotation:      "ns-a/net-b",
+				"k8s.v1.cni.cncf.io/networks": "net-b",
+				"k8s.v1.cni.cncf.io/network-status": `[{"name":"ns-a/net-b","interface":"eth0","ips":["10.0.0.2"],"default":true},
+					{"name":"ns-a/net-b","interface":"net1","ips":["10.1.0.2"]}]`,
+			},
+			wantIfaces: []InterfaceInfo{eth0("ns-a/net-b"), net1},
+		},
+		{
+			name: "cluster default network is not policed without the annotation",
+			annotations: map[string]string{
+				"k8s.v1.cni.cncf.io/networks":       "net-b",
+				"k8s.v1.cni.cncf.io/network-status": status("kube-system/net-a"),
+			},
+			wantIfaces: []InterfaceInfo{net1},
+		},
+		{
+			name: "default entry that is not a net-attach-def is ignored",
+			annotations: map[string]string{
+				DefaultNetworkAnnotation:            "net-a",
+				"k8s.v1.cni.cncf.io/networks":       "net-b",
+				"k8s.v1.cni.cncf.io/network-status": status("k8s-pod-network"),
+			},
+			wantIfaces: []InterfaceInfo{net1},
 		},
 	}
 
@@ -306,103 +340,15 @@ func TestNewPodInfoFromPodDefaultNetwork(t *testing.T) {
 			pod := &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "ns-a", Annotations: tc.annotations},
 				Spec:       corev1.PodSpec{NodeName: "node-a"},
-				Status: corev1.PodStatus{
-					Phase: corev1.PodRunning,
-					ContainerStatuses: []corev1.ContainerStatus{
-						{Name: "app", ContainerID: "cri-o://container-a", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
-					},
-				},
+				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 			}
-			conn := &fakeRuntimeConn{t: t, response: containerStatusWithInfo(`{"pid":1234}`)}
 
-			podInfo, err := NewPodInfoFromPod(context.Background(), pod, pb.NewRuntimeServiceClient(conn), "node-a",
-				[]string{tc.networkPlugin}, &mockNetDefResolver{pluginType: "macvlan"})
+			podInfo, err := NewPodInfoFromPod(context.Background(), pod, nil, "node-a", []string{"macvlan"}, nads)
 			if err != nil {
 				t.Fatalf("NewPodInfoFromPod() error = %v", err)
 			}
-			if len(podInfo.Interfaces) != len(tc.wantIfaces) {
-				t.Fatalf("interfaces = %+v, want %+v", podInfo.Interfaces, tc.wantIfaces)
-			}
-			for i, want := range tc.wantIfaces {
-				got := podInfo.Interfaces[i]
-				if got.NetattachName != want.NetattachName || got.InterfaceName != want.InterfaceName ||
-					got.InterfaceType != want.InterfaceType || !slices.Equal(got.IPs, want.IPs) {
-					t.Errorf("interfaces[%d] = %+v, want %+v", i, got, want)
-				}
-			}
-			if len(tc.wantIfaces) == 0 {
-				if podInfo.NetNSPath != "" {
-					t.Errorf("NetNSPath = %q, want empty", podInfo.NetNSPath)
-				}
-				return
-			}
-			if podInfo.NetNSPath != "/proc/1234/ns/net" {
-				t.Errorf("NetNSPath = %q, want /proc/1234/ns/net", podInfo.NetNSPath)
-			}
-		})
-	}
-}
-
-// TestParseDefaultNetworkAnnotation covers the annotation parsing itself,
-// including the JSON form and the absent/empty cases.
-func TestParseDefaultNetworkAnnotation(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name          string
-		annotation    map[string]string
-		wantLen       int
-		wantName      string
-		wantNamespace string
-		wantErr       bool
-	}{
-		{name: "absent", annotation: nil, wantLen: 0},
-		{name: "empty", annotation: map[string]string{DefaultNetworkAnnotation: "  "}, wantLen: 0},
-		{
-			name:       "plain name",
-			annotation: map[string]string{DefaultNetworkAnnotation: "net-a"},
-			wantLen:    1, wantName: "net-a", wantNamespace: "ns-a",
-		},
-		{
-			name:       "namespaced name",
-			annotation: map[string]string{DefaultNetworkAnnotation: "other-ns/net-a"},
-			wantLen:    1, wantName: "net-a", wantNamespace: "other-ns",
-		},
-		{
-			name:       "json form",
-			annotation: map[string]string{DefaultNetworkAnnotation: `[{"name":"net-a","namespace":"other-ns"}]`},
-			wantLen:    1, wantName: "net-a", wantNamespace: "other-ns",
-		},
-		{
-			name:       "invalid json",
-			annotation: map[string]string{DefaultNetworkAnnotation: `[{"name":`},
-			wantErr:    true,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "ns-a", Annotations: tc.annotation}}
-			networks, err := parseDefaultNetworkAnnotation(pod)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("parseDefaultNetworkAnnotation() error = nil, want error")
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("parseDefaultNetworkAnnotation() error = %v", err)
-			}
-			if len(networks) != tc.wantLen {
-				t.Fatalf("networks = %+v, want %d entries", networks, tc.wantLen)
-			}
-			if tc.wantLen == 0 {
-				return
-			}
-			if networks[0].Name != tc.wantName || networks[0].Namespace != tc.wantNamespace {
-				t.Errorf("networks[0] = %s/%s, want %s/%s", networks[0].Namespace, networks[0].Name, tc.wantNamespace, tc.wantName)
+			if !reflect.DeepEqual(podInfo.Interfaces, tc.wantIfaces) {
+				t.Errorf("interfaces = %+v, want %+v", podInfo.Interfaces, tc.wantIfaces)
 			}
 		})
 	}
