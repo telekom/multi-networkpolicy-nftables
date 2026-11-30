@@ -180,9 +180,10 @@ the pod network namespace, i.e. they traverse the `forward` hook and never
 Kata offers `l3forwarding` only in its Rust runtime (`runtime-rs`), where it is
 experimental, IPv4 only and limited to a single network interface per pod
 network namespace. The Go runtime supports `macvtap`, `tcfilter` and `none`
-only, so the flag has no effect on its pods. Because of the single interface,
-policies apply to such a pod only if that interface, its primary network, is
-on a managed network.
+only, so the flag has no effect on its pods. The controller manages only the
+secondary interfaces listed in `k8s.v1.cni.cncf.io/networks`, never the primary
+one. Until Kata supports more than one interface per pod with `l3forwarding`,
+the flag therefore has no effect on Kata pods either.
 
 With the flag enabled, an additional `forward` base chain is created in the
 pod's `multi-networkpolicy-filter` table. Direction is classified with the same
