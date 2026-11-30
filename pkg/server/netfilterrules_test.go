@@ -18,10 +18,12 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -2595,5 +2597,51 @@ func TestBootstrapForwardFiltering(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestForwardFilteringDisableRemovesChain checks that re-applying a pod with
+// forward filtering disabled removes the forward chain that an earlier apply
+// with the flag created, and keeps the input and output jumps.
+func TestForwardFilteringDisableRemovesChain(t *testing.T) {
+	c, newNS := nftest.OpenSystemConn(t, true, DEBUG)
+	defer nftest.CleanupSystemConn(t, newNS, DEBUG)
+	defer c.FlushRuleset()
+	defer c.CloseLasting()
+	c.FlushRuleset()
+
+	podMockInfo := &controllers.PodInfo{
+		Interfaces: []controllers.InterfaceInfo{
+			{NetattachName: "one", InterfaceName: "eth0", IPs: []netip.Addr{netip.MustParseAddr("10.0.0.1")}},
+		},
+	}
+	for _, enabled := range []bool{true, false} {
+		state, err := bootstrapNetfilterRules(c, controllers.CommonRuleConfig{EnableForwardFiltering: enabled}, podMockInfo)
+		if err != nil {
+			t.Fatalf("bootstrapNetfilterRules(enabled=%v) failed: %v", enabled, err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("flush (enabled=%v): %v", enabled, err)
+		}
+		if err := state.cleanup(); err != nil {
+			t.Fatalf("cleanup (enabled=%v): %v", enabled, err)
+		}
+	}
+
+	filterTable, err := c.ListTableOfFamily(FilterTableName, nftables.TableFamilyINet)
+	if err != nil {
+		t.Fatalf("c.ListTableOfFamily(%q) failed: %v", FilterTableName, err)
+	}
+	if _, err := c.ListChain(filterTable, "forward"); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("c.ListChain(forward) error = %v, want %v", err, os.ErrNotExist)
+	}
+	for _, name := range []string{"input", "output"} {
+		rules, err := c.GetRules(filterTable, &nftables.Chain{Name: name})
+		if err != nil {
+			t.Fatalf("c.GetRules(%s) failed: %v", name, err)
+		}
+		if len(rules) != 1 {
+			t.Errorf("%s chain has %d rules, want 1", name, len(rules))
+		}
 	}
 }
