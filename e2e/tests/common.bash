@@ -38,14 +38,6 @@ get_net2_ip6() {
 	fi
 }
 
-# daemon_has_arg reports whether the multi-networkpolicy DaemonSet is configured
-# with the given container argument.
-# Usage: daemon_has_arg <arg>
-daemon_has_arg() {
-	kubectl -n kube-system get daemonset multi-networkpolicy-ds-amd64 \
-		-o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null | grep -q -- "$1"
-}
-
 # daemon_arg_index prints the index of the given container argument in the
 # multi-networkpolicy DaemonSet, or nothing if the argument is not set.
 # Usage: idx=$(daemon_arg_index <arg>)
@@ -69,7 +61,7 @@ wait_for_daemon_rollout() {
 # teardown_file_common always removes the flag again, so a failing test cannot
 # leak it into the following test suites.
 enable_forward_filtering() {
-	if daemon_has_arg "--enable-forward-filtering"; then
+	if [ -n "$(daemon_arg_index "--enable-forward-filtering")" ]; then
 		return 0
 	fi
 	echo "# Enabling --enable-forward-filtering on the daemon" >&3
