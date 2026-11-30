@@ -107,7 +107,7 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.BoolVar(&o.enableForwardFiltering, "enable-forward-filtering", false,
 		"Also filter traffic routed through the pod network namespace (nftables forward hook). "+
 			"Required for sandboxed runtimes that L3-forward pod traffic instead of terminating it locally, "+
-			"e.g. Kata Containers with internetworking_model=l3forwarding. Leave disabled for runc-only nodes.")
+			"e.g. Kata Containers with internetworking_model=l3forwarding. Also filters traffic that multi-homed pods route between their interfaces.")
 	fs.StringVar(&o.allowSrcPrefixText, "allow-src-prefix", "", "Accept source IP prefix list, comma separated CIDRs (e.g. \"fe80::/10\")")
 	fs.StringVar(&o.allowDstPrefixText, "allow-dst-prefix", "", "Accept destination IP prefix list, comma separated CIDRs (e.g. \"fe80::/10,ff00::/8\")")
 	fs.IntVar(&o.healthPort, "health-port", 0, "TCP port for the health HTTP server (0 to disable, 1-65535 to enable).")

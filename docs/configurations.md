@@ -178,8 +178,11 @@ the pod network namespace, i.e. they traverse the `forward` hook and never
 ```
 
 Kata offers `l3forwarding` only in its Rust runtime (`runtime-rs`), where it is
-experimental. The Go runtime supports `macvtap`, `tcfilter` and `none` only, so
-the flag has no effect on its pods.
+experimental, IPv4 only and limited to a single network interface per pod
+network namespace. The Go runtime supports `macvtap`, `tcfilter` and `none`
+only, so the flag has no effect on its pods. Because of the single interface,
+policies apply to such a pod only if that interface, its primary network, is
+on a managed network.
 
 With the flag enabled, an additional `forward` base chain is created in the
 pod's `multi-networkpolicy-filter` table. Direction is classified with the same
@@ -191,9 +194,11 @@ working connection tracking.
 
 Notes:
 
-* The flag is off by default and has no effect on regular runc pods. It is safe
-  to leave it disabled on nodes without sandboxed runtimes. Turning it off again
-  removes the `forward` chain on the next sync.
+* The flag is off by default and has no effect on pods that do not route
+  between their interfaces, which covers regular runc pods. It is safe to leave
+  it disabled on nodes without sandboxed runtimes. The flag applies to the
+  whole DaemonSet. After a restart with the flag off, the `forward` chain is
+  gone from every pod.
 * Enable it only on nodes that actually L3-forward pod traffic. On a node with
   multi-homed pods that route between their own interfaces, enabling it makes
   that routed traffic subject to network policies as well, which may drop
