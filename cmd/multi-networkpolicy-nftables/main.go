@@ -32,6 +32,7 @@ import (
 	netdefv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"github.com/spf13/cobra"
 	"github.com/telekom/multi-networkpolicy-nftables/pkg/controller"
+	"github.com/telekom/multi-networkpolicy-nftables/pkg/controllers"
 	"github.com/telekom/multi-networkpolicy-nftables/pkg/server"
 
 	corev1 "k8s.io/api/core/v1"
@@ -186,6 +187,9 @@ func run(opts *server.Options) error {
 		NetworkPlugins:           cfg.NetworkPlugins,
 		CommonCfg:                cfg.CommonRuleConfig,
 		ContainerRuntimeEndpoint: cfg.ContainerRuntimeEndpoint,
+	}
+	if cfg.EnableDefaultNetworkFiltering {
+		reconciler.DefaultNetwork = &controllers.LastKnownResolver{Resolver: reconciler}
 	}
 	defer func() {
 		if cerr := reconciler.CloseCRI(); cerr != nil {

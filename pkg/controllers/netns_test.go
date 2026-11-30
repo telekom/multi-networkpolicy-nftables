@@ -257,8 +257,19 @@ func TestNewPodInfoFromPodDefaultNetwork(t *testing.T) {
 	tests := []struct {
 		name        string
 		annotations map[string]string
+		disabled    bool // without --enable-default-network-filtering
 		wantIfaces  []InterfaceInfo
 	}{
+		{
+			name: "default network is not policed unless enabled",
+			annotations: map[string]string{
+				DefaultNetworkAnnotation:            "net-a",
+				"k8s.v1.cni.cncf.io/networks":       "net-b",
+				"k8s.v1.cni.cncf.io/network-status": status("kube-system/net-a"),
+			},
+			disabled:   true,
+			wantIfaces: []InterfaceInfo{net1},
+		},
 		{
 			name: "qualified default network only",
 			annotations: map[string]string{
@@ -343,7 +354,11 @@ func TestNewPodInfoFromPodDefaultNetwork(t *testing.T) {
 				Status:     corev1.PodStatus{Phase: corev1.PodRunning},
 			}
 
-			podInfo, err := NewPodInfoFromPod(context.Background(), pod, nil, "node-a", []string{"macvlan"}, nads)
+			var defaultNet NetDefResolver
+			if !tc.disabled {
+				defaultNet = nads
+			}
+			podInfo, err := NewPodInfoFromPodWithDefaultNetwork(context.Background(), pod, nil, "node-a", []string{"macvlan"}, nads, defaultNet)
 			if err != nil {
 				t.Fatalf("NewPodInfoFromPod() error = %v", err)
 			}
@@ -351,5 +366,53 @@ func TestNewPodInfoFromPodDefaultNetwork(t *testing.T) {
 				t.Errorf("interfaces = %+v, want %+v", podInfo.Interfaces, tc.wantIfaces)
 			}
 		})
+	}
+}
+
+// TestLastKnownResolverKeepsDefaultNetworkPoliced checks that a default
+// net-attach-def that was resolved once keeps eth0 policed after it is deleted,
+// and that one that was never resolved only costs the pod its eth0.
+func TestLastKnownResolverKeepsDefaultNetworkPoliced(t *testing.T) {
+	t.Parallel()
+
+	defaultNAD := types.NamespacedName{Namespace: "kube-system", Name: "net-a"}
+	nads := fakeNetDefs{
+		defaultNAD:                         "macvlan",
+		{Namespace: "ns-a", Name: "net-b"}: "macvlan",
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod-a", Namespace: "ns-a", Annotations: map[string]string{
+			DefaultNetworkAnnotation:      "net-a",
+			"k8s.v1.cni.cncf.io/networks": "net-b",
+			"k8s.v1.cni.cncf.io/network-status": `[{"name":"kube-system/net-a","interface":"eth0","ips":["10.0.0.2"],"default":true},
+				{"name":"ns-a/net-b","interface":"net1","ips":["10.1.0.2"]}]`,
+		}},
+		Spec:   corev1.PodSpec{NodeName: "node-a"},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	interfaces := func(defaultNet NetDefResolver) []string {
+		t.Helper()
+		podInfo, err := NewPodInfoFromPodWithDefaultNetwork(context.Background(), pod, nil, "node-a", []string{"macvlan"}, nads, defaultNet)
+		if err != nil {
+			t.Fatalf("NewPodInfoFromPodWithDefaultNetwork() error = %v", err)
+		}
+		var names []string
+		for _, i := range podInfo.Interfaces {
+			names = append(names, i.InterfaceName)
+		}
+		return names
+	}
+
+	seen := &LastKnownResolver{Resolver: nads}
+	if got, want := interfaces(seen), []string{"eth0", "net1"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("interfaces = %v, want %v", got, want)
+	}
+	delete(nads, defaultNAD)
+	if got, want := interfaces(seen), []string{"eth0", "net1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("after the net-attach-def is gone: interfaces = %v, want %v", got, want)
+	}
+	// A daemon that never saw the net-attach-def cannot know its plugin type.
+	if got, want := interfaces(&LastKnownResolver{Resolver: nads}), []string{"net1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("never resolved: interfaces = %v, want %v", got, want)
 	}
 }

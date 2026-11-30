@@ -35,6 +35,10 @@ type NodeReconciler struct {
 	HostPrefix     string
 	NetworkPlugins []string
 	CommonCfg      controllers.CommonRuleConfig
+	// DefaultNetwork resolves the net-attach-def behind a pod's primary
+	// interface (--enable-default-network-filtering). Nil leaves primary
+	// interfaces unpoliced.
+	DefaultNetwork controllers.NetDefResolver
 	CriClient      pb.RuntimeServiceClient
 	CriConn        *grpc.ClientConn
 
@@ -159,7 +163,7 @@ func (r *NodeReconciler) GetNamespaceInfo(ctx context.Context, namespace string)
 
 // GetPodInfo extracts pod interface metadata and resolves its network namespace when needed.
 func (r *NodeReconciler) GetPodInfo(ctx context.Context, pod *corev1.Pod) (*controllers.PodInfo, error) {
-	podInfo, err := controllers.NewPodInfoFromPod(ctx, pod, nil, r.NodeName, r.NetworkPlugins, r)
+	podInfo, err := controllers.NewPodInfoFromPodWithDefaultNetwork(ctx, pod, nil, r.NodeName, r.NetworkPlugins, r, r.DefaultNetwork)
 	if err != nil {
 		return nil, fmt.Errorf("build pod info for %s/%s: %w", pod.Namespace, pod.Name, err)
 	}

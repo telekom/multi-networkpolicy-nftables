@@ -6,6 +6,8 @@
 # namespace. Multus resolves it in kube-system, so the policy for eth0 uses
 # "kube-system/macvlan-defnet". The pods also have a secondary network (net1)
 # with its own policy, which must be enforced independently.
+# The e2e DaemonSet sets --enable-default-network-filtering; without it eth0
+# is not policed.
 
 setup_file() {
 	cd $BATS_TEST_DIRNAME

@@ -116,6 +116,7 @@ func TestBuildReconcilerConfigCarriesOptions(t *testing.T) {
 	opts.syncPeriod = 7
 	opts.acceptICMP = true
 	opts.allowDstPrefixText = "ff00::/8"
+	opts.enableDefaultNetworkFiltering = true
 
 	cfg, err := opts.BuildReconcilerConfig()
 	if err != nil {
@@ -141,6 +142,9 @@ func TestBuildReconcilerConfigCarriesOptions(t *testing.T) {
 	}
 	if cfg.SyncPeriodSeconds != opts.syncPeriod {
 		t.Fatalf("SyncPeriodSeconds = %d, want %d", cfg.SyncPeriodSeconds, opts.syncPeriod)
+	}
+	if !cfg.EnableDefaultNetworkFiltering {
+		t.Fatal("EnableDefaultNetworkFiltering = false, want true")
 	}
 	if !cfg.CommonRuleConfig.AcceptICMP {
 		t.Fatal("CommonRuleConfig.AcceptICMP = false, want true")
