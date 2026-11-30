@@ -1,0 +1,183 @@
+---
+# The pods in this suite replace their primary network with a net-attach-def
+# via the Multus "v1.multus-cni.io/default-network" annotation and also
+# request a secondary network.
+#
+# The default network is given without a namespace. Multus resolves it in its
+# own namespace (kube-system), not the pod namespace, so the policy for eth0
+# uses "kube-system/macvlan-defnet". The secondary network is resolved in the
+# pod namespace as usual.
+#
+# Multus passes the requested "ips" of the default network to static IPAM via
+# CNI_ARGS (IP=...), not via runtimeConfig, so "capabilities" has no effect on
+# macvlan-defnet; it is kept only to mirror the secondary NAD.
+#
+# eth0 and net1 are macvlans on the same parent, so they share one L2 segment.
+# With the kernel default arp_ignore=0 a pod answers ARP for its eth0 address
+# on net1 too (and vice versa), so a peer may send eth0 traffic to the net1
+# MAC. That traffic then hits the policy of the other interface. The pods set
+# arp_ignore=1 and arp_announce=2 so each address is only reachable on its own
+# interface, which the per-interface policies below rely on.
+apiVersion: "k8s.cni.cncf.io/v1"
+kind: NetworkAttachmentDefinition
+metadata:
+  namespace: kube-system
+  name: macvlan-defnet
+spec:
+  config: '{
+            "cniVersion": "0.3.1",
+            "name": "macvlan-defnet",
+            "plugins": [
+                {
+                    "type": "macvlan",
+                    "mode": "bridge",
+                    "capabilities": {"ips": true },
+                    "ipam":{
+                      "type":"static"
+                    }
+                }]
+        }'
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+    name: test-default-network
+---
+apiVersion: "k8s.cni.cncf.io/v1"
+kind: NetworkAttachmentDefinition
+metadata:
+  namespace: test-default-network
+  name: macvlan-defnet-sec
+spec:
+  config: '{
+            "cniVersion": "0.3.1",
+            "name": "macvlan-defnet-sec",
+            "plugins": [
+                {
+                    "type": "macvlan",
+                    "mode": "bridge",
+                    "capabilities": {"ips": true },
+                    "ipam":{
+                      "type":"static"
+                    }
+                }]
+        }'
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-server
+  namespace: test-default-network
+  annotations:
+    v1.multus-cni.io/default-network: '[{"name":"macvlan-defnet","ips":["2.2.42.1/24"]}]'
+    k8s.v1.cni.cncf.io/networks: '[{"name":"macvlan-defnet-sec","ips":["2.2.43.1/24"]}]'
+  labels:
+    app: test-default-network
+    name: pod-server
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: macvlan-worker1
+    image: localhost:5000/multi-networkpolicy-nftables:e2e-test
+    imagePullPolicy: Never
+    command:
+    - sh
+    - -c
+    - |
+      echo 1 > /proc/sys/net/ipv4/conf/all/arp_ignore
+      echo 2 > /proc/sys/net/ipv4/conf/all/arp_announce
+      exec nc -klp 5555
+    securityContext:
+      privileged: true
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-client-a
+  namespace: test-default-network
+  annotations:
+    v1.multus-cni.io/default-network: '[{"name":"macvlan-defnet","ips":["2.2.42.11/24"]}]'
+    k8s.v1.cni.cncf.io/networks: '[{"name":"macvlan-defnet-sec","ips":["2.2.43.11/24"]}]'
+  labels:
+    app: test-default-network
+    name: pod-client-a
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: macvlan-worker1
+    image: localhost:5000/multi-networkpolicy-nftables:e2e-test
+    imagePullPolicy: Never
+    command:
+    - sh
+    - -c
+    - |
+      echo 1 > /proc/sys/net/ipv4/conf/all/arp_ignore
+      echo 2 > /proc/sys/net/ipv4/conf/all/arp_announce
+      exec nc -klp 5555
+    securityContext:
+      privileged: true
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-client-b
+  namespace: test-default-network
+  annotations:
+    v1.multus-cni.io/default-network: '[{"name":"macvlan-defnet","ips":["2.2.42.12/24"]}]'
+    k8s.v1.cni.cncf.io/networks: '[{"name":"macvlan-defnet-sec","ips":["2.2.43.12/24"]}]'
+  labels:
+    app: test-default-network
+    name: pod-client-b
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: macvlan-worker1
+    image: localhost:5000/multi-networkpolicy-nftables:e2e-test
+    imagePullPolicy: Never
+    command:
+    - sh
+    - -c
+    - |
+      echo 1 > /proc/sys/net/ipv4/conf/all/arp_ignore
+      echo 2 > /proc/sys/net/ipv4/conf/all/arp_announce
+      exec nc -klp 5555
+    securityContext:
+      privileged: true
+---
+# eth0 (default network): only client-a may connect.
+apiVersion: k8s.cni.cncf.io/v1beta1
+kind: MultiNetworkPolicy
+metadata:
+  name: testnetwork-policy-defnet-1
+  namespace: test-default-network
+  annotations:
+    k8s.v1.cni.cncf.io/policy-for: kube-system/macvlan-defnet
+spec:
+  podSelector:
+    matchLabels:
+      name: pod-server
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - ipBlock:
+        cidr: 2.2.42.11/32
+---
+# net1 (secondary network): only client-b may connect.
+apiVersion: k8s.cni.cncf.io/v1beta1
+kind: MultiNetworkPolicy
+metadata:
+  name: testnetwork-policy-defnet-2
+  namespace: test-default-network
+  annotations:
+    k8s.v1.cni.cncf.io/policy-for: macvlan-defnet-sec
+spec:
+  podSelector:
+    matchLabels:
+      name: pod-server
+  policyTypes:
+  - Ingress
+  ingress:
+  - from:
+    - ipBlock:
+        cidr: 2.2.43.12/32

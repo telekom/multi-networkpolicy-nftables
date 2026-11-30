@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	netdefv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
@@ -17,6 +18,59 @@ import (
 	pb "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
 )
+
+// DefaultNetworkAnnotation is the Multus annotation that replaces a pod's
+// default (primary) network with a NetworkAttachmentDefinition.
+const DefaultNetworkAnnotation = "v1.multus-cni.io/default-network"
+
+// defaultNetworkAttachment returns the net-attach-def that Multus attached as
+// the pod's primary network for DefaultNetworkAnnotation. Multus resolves the
+// annotation itself (an unqualified name lives in its multusNamespace, not the
+// pod namespace) and records the result as the default network-status entry,
+// named "<namespace>/<name>"; see tryLoadK8sPodDefaultNetwork in multus-cni.
+func defaultNetworkAttachment(pod *corev1.Pod, statuses []netdefv1.NetworkStatus) (types.NamespacedName, bool) {
+	if _, ok := pod.Annotations[DefaultNetworkAnnotation]; !ok {
+		return types.NamespacedName{}, false
+	}
+	for _, s := range statuses {
+		if !s.Default {
+			continue
+		}
+		// Only a net-attach-def delegate is recorded as "<namespace>/<name>".
+		namespace, name, ok := strings.Cut(s.Name, "/")
+		if !ok {
+			return types.NamespacedName{}, false
+		}
+		return types.NamespacedName{Namespace: namespace, Name: name}, true
+	}
+	return types.NamespacedName{}, false
+}
+
+// LastKnownResolver wraps a NetDefResolver for default networks. When a lookup
+// fails it answers with the plugin type it last resolved for that
+// net-attach-def, so a deleted or broken net-attach-def does not take a policed
+// interface out of enforcement.
+//
+// ponytail: entries are never removed; bounded by the number of
+// net-attach-defs used as default networks.
+type LastKnownResolver struct {
+	Resolver NetDefResolver
+	known    sync.Map // types.NamespacedName -> plugin type
+}
+
+// GetPluginType implements NetDefResolver.
+func (l *LastKnownResolver) GetPluginType(ctx context.Context, namespacedName types.NamespacedName) (string, error) {
+	pluginType, err := l.Resolver.GetPluginType(ctx, namespacedName)
+	if err == nil {
+		l.known.Store(namespacedName, pluginType)
+		return pluginType, nil
+	}
+	if last, ok := l.known.Load(namespacedName); ok {
+		klog.Errorf("default network %s: keeping last known plugin type %q: %v", namespacedName, last, err)
+		return last.(string), nil
+	}
+	return "", err
+}
 
 // GetPodNetNSPathWithContext resolves the pod network namespace path via CRI.
 func GetPodNetNSPathWithContext(ctx context.Context, criClient pb.RuntimeServiceClient, pod *corev1.Pod) (string, error) {
@@ -102,7 +156,17 @@ func parseInterfaceIPs(ips []string) []netip.Addr {
 }
 
 // NewPodInfoFromPod builds PodInfo for a pod using CRI and network definitions.
+// It does not look up the pod's default network, so the primary interface is
+// only policed when its net-attach-def is also one of the pod's secondary
+// networks.
 func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.RuntimeServiceClient, hostname string, networkPlugins []string, netdefResolver NetDefResolver) (*PodInfo, error) {
+	return NewPodInfoFromPodWithDefaultNetwork(ctx, pod, criClient, hostname, networkPlugins, netdefResolver, nil)
+}
+
+// NewPodInfoFromPodWithDefaultNetwork is NewPodInfoFromPod with a resolver for
+// the net-attach-def behind the pod's primary interface
+// (DefaultNetworkAnnotation). A nil defaultNetResolver skips that lookup.
+func NewPodInfoFromPodWithDefaultNetwork(ctx context.Context, pod *corev1.Pod, criClient pb.RuntimeServiceClient, hostname string, networkPlugins []string, netdefResolver, defaultNetResolver NetDefResolver) (*PodInfo, error) {
 	var statuses []netdefv1.NetworkStatus
 	var netnsPath string
 	var netifs []InterfaceInfo
@@ -144,6 +208,23 @@ func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.Runtim
 			}
 			klog.V(8).Infof("networkPlugins[%s], %v", namespacedName, pluginType)
 			networkPluginsMap[namespacedName] = pluginType
+		}
+		if namespacedName, ok := defaultNetworkAttachment(pod, statuses); ok && defaultNetResolver != nil {
+			if _, seen := networkPluginsMap[namespacedName]; !seen {
+				// Skip only the default network on error, so secondary networks
+				// stay enforced.
+				pluginType, err := defaultNetResolver.GetPluginType(ctx, namespacedName)
+				if ctx.Err() != nil {
+					// Not a verdict on the net-attach-def: retry instead of
+					// applying the pod without its primary interface.
+					return nil, fmt.Errorf("resolve plugin type for default network %s: %w", namespacedName, err)
+				}
+				if err != nil {
+					klog.Errorf("pod %s/%s: skipping default network %s: %v", pod.Namespace, pod.Name, namespacedName, err)
+				} else {
+					networkPluginsMap[namespacedName] = pluginType
+				}
+			}
 		}
 		klog.V(6).Infof("netdef->pluginMap: %v", networkPluginsMap)
 

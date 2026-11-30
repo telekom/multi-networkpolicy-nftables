@@ -100,3 +100,62 @@ Some networks may require accepting traffic from/to specific address prefixes fo
 --allow-src-prefix=fe80::/10
 --allow-dst-prefix=fe80::/10,ff00::/8
 ```
+
+#### Pods using a net-attach-def as their primary network
+
+Multus can replace a pod's primary network with a NetworkAttachmentDefinition via
+the `v1.multus-cni.io/default-network` annotation. Such pods may have no
+`k8s.v1.cni.cncf.io/networks` annotation, and their net-attach-def backed
+interface is `eth0` rather than `net1`. By default the daemon does not police
+that interface. To police it, start the daemon with:
+
+```
+--enable-default-network-filtering
+```
+
+The flag is off by default because it changes what existing policies isolate,
+see "Isolation covers `eth0`" below.
+Without the flag, the primary interface is only policed in one case, as in
+earlier versions: when the pod also lists the same net-attach-def in
+`k8s.v1.cni.cncf.io/networks`.
+
+The daemon uses the net-attach-def that Multus recorded for the primary
+interface in the pod's `k8s.v1.cni.cncf.io/network-status` annotation (the
+entry with `"default": true`), so it always matches what Multus attached.
+
+Multus resolves an unqualified name in this annotation in its own namespace
+(`multusNamespace` in the Multus configuration, default `kube-system`), not in
+the pod's namespace. For example, a pod in `ns-a` annotated with
+`v1.multus-cni.io/default-network: macvlan-net` is attached to
+`kube-system/macvlan-net`, and a policy for its primary interface needs:
+
+```
+k8s.v1.cni.cncf.io/policy-for: kube-system/macvlan-net
+```
+
+`policy-for: macvlan-net` in `ns-a` would mean `ns-a/macvlan-net` and does not
+match. Qualify the annotation (`<namespace>/<name>`) to use a net-attach-def from
+another namespace.
+
+As with secondary networks, the plugin type of the net-attach-def must be listed in
+`--network-plugins` (default: `macvlan`), so a pod whose default network uses a
+plugin outside that list keeps its primary interface unfiltered.
+The cluster default network itself (Multus `clusterNetwork`) is not policed for
+pods without the annotation, even when it is a net-attach-def.
+
+If the net-attach-def can no longer be read (deleted, or its CNI config no
+longer parses), the daemon logs the error and keeps using the plugin type it
+last read, so a policed `eth0` stays policed. A daemon that has not read the
+net-attach-def since it started cannot know the plugin type: it logs the error
+and leaves only the primary interface unfiltered until the net-attach-def is
+back. The pod's secondary networks are policed in both cases.
+
+##### Isolation covers `eth0`
+
+Once policed, the primary interface is treated like a secondary one: a pod
+selected by a MultiNetworkPolicy for one of its networks drops unmatched
+traffic in that direction on all of its policed interfaces. Before enabling the
+flag, check pods whose default network uses a plugin in `--network-plugins` and
+that are selected by policies for their secondary networks: their `eth0` is
+then isolated in the same direction. Allow what such pods still need on `eth0`,
+such as DNS and other cluster traffic, in a policy for the default network.

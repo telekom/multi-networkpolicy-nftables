@@ -58,6 +58,10 @@ type Options struct {
 	logLevel  string
 	logFormat string
 
+	// enableDefaultNetworkFiltering also polices primary interfaces that Multus
+	// attached from a net-attach-def (v1.multus-cni.io/default-network).
+	enableDefaultNetworkFiltering bool
+
 	// updated by command line parsing
 	allowSrcPrefix []string
 	allowDstPrefix []string
@@ -73,6 +77,9 @@ type ReconcilerConfig struct {
 	NetworkPlugins           []string
 	SyncPeriodSeconds        int
 	CommonRuleConfig         controllers.CommonRuleConfig
+
+	// EnableDefaultNetworkFiltering is --enable-default-network-filtering.
+	EnableDefaultNetworkFiltering bool
 }
 
 // AddFlags adds command line flags into command
@@ -86,6 +93,9 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.hostnameOverride, "hostname-override", o.hostnameOverride, "If non-empty, will use this string as identification instead of the actual hostname.")
 	fs.StringVar(&o.hostPrefix, "host-prefix", o.hostPrefix, "If non-empty, will use this string as prefix for host filesystem.")
 	fs.StringSliceVar(&o.networkPlugins, "network-plugins", []string{"macvlan"}, "List of network plugins to be be considered for network policies.")
+	fs.BoolVar(&o.enableDefaultNetworkFiltering, "enable-default-network-filtering", false,
+		"Also filter a pod's primary interface when Multus attached it from a net-attach-def "+
+			"(v1.multus-cni.io/default-network annotation) whose plugin is listed in --network-plugins.")
 	deprecatedIptablesStatePath := ""
 	fs.StringVar(&deprecatedIptablesStatePath, "pod-iptables", "", "Deprecated: pod iptables state is no longer persisted.")
 	_ = fs.MarkDeprecated("pod-iptables", "no longer used; pod iptables state is no longer persisted")
@@ -183,6 +193,8 @@ func (o *Options) BuildReconcilerConfig() (*ReconcilerConfig, error) {
 			AllowSrcPrefix: o.allowSrcPrefix,
 			AllowDstPrefix: o.allowDstPrefix,
 		},
+
+		EnableDefaultNetworkFiltering: o.enableDefaultNetworkFiltering,
 	}, nil
 }
 

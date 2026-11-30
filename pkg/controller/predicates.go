@@ -7,6 +7,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	klog "k8s.io/klog/v2"
+
+	"github.com/telekom/multi-networkpolicy-nftables/pkg/controllers"
 )
 
 const policyNetworkAnnotation = "k8s.v1.cni.cncf.io/policy-for"
@@ -111,6 +113,8 @@ func containerStatusesChanged(oldStatuses, newStatuses []corev1.ContainerStatus)
 var networkAnnotationKeys = []string{
 	"k8s.v1.cni.cncf.io/network-status",
 	"k8s.v1.cni.cncf.io/networks",
+	// A pod can also be attached to a net-attach-def as its primary network.
+	controllers.DefaultNetworkAnnotation,
 }
 
 func networkAnnotationsChanged(oldAnnotations, newAnnotations map[string]string) bool {
