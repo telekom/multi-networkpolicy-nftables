@@ -21,7 +21,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -191,12 +190,12 @@ func TestApplyPolicyPortsRulesEgressNamedPorts(t *testing.T) {
 	}
 
 	http8080 := []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}}
-	peers := map[string]*controllers.PodInfo{
-		"10.1.1.1": {ContainerPorts: http8080},
-		"10.1.1.2": {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 9090}}},
-		"fd00::5":  {ContainerPorts: http8080},
-		"10.1.1.3": {ContainerPorts: []corev1.ContainerPort{{Name: "other", ContainerPort: 8080}}},
-		"10.1.1.4": {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080, Protocol: corev1.ProtocolUDP}}},
+	peers := map[netip.Addr]*controllers.PodInfo{
+		netip.MustParseAddr("10.1.1.1"): {ContainerPorts: http8080},
+		netip.MustParseAddr("10.1.1.2"): {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 9090}}},
+		netip.MustParseAddr("fd00::5"):  {ContainerPorts: http8080},
+		netip.MustParseAddr("10.1.1.3"): {ContainerPorts: []corev1.ContainerPort{{Name: "other", ContainerPort: 8080}}},
+		netip.MustParseAddr("10.1.1.4"): {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080, Protocol: corev1.ProtocolUDP}}},
 	}
 	tcp := corev1.ProtocolTCP
 	p80, http, missing := intstr.FromInt32(80), intstr.FromString("http"), intstr.FromString("missing")
@@ -251,7 +250,7 @@ func TestEgressNamedPortTuplesFollowPeers(t *testing.T) {
 
 	http := intstr.FromString("http")
 	ports := []multiv1beta1.MultiNetworkPolicyPort{{Port: &http}}
-	reconcile := func(peers map[string]*controllers.PodInfo) {
+	reconcile := func(peers map[netip.Addr]*controllers.PodInfo) {
 		t.Helper()
 		if err := nftState.applyPolicyPortsRules(nftState.egressChain.Name, nftState.egressChain, "ns/p", ports, 0, namedPortTargets{peers: peers}); err != nil {
 			t.Fatalf("applyPolicyPortsRules(): %v", err)
@@ -264,13 +263,13 @@ func TestEgressNamedPortTuplesFollowPeers(t *testing.T) {
 		}
 	}
 
-	reconcile(map[string]*controllers.PodInfo{
-		"10.1.1.1": {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}}},
-		"fd00::5":  {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}}},
+	reconcile(map[netip.Addr]*controllers.PodInfo{
+		netip.MustParseAddr("10.1.1.1"): {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}}},
+		netip.MustParseAddr("fd00::5"):  {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}}},
 	})
-	reconcile(map[string]*controllers.PodInfo{
-		"10.1.1.1": {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 9090}}},
-		"10.1.1.2": {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}}},
+	reconcile(map[netip.Addr]*controllers.PodInfo{
+		netip.MustParseAddr("10.1.1.1"): {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 9090}}},
+		netip.MustParseAddr("10.1.1.2"): {ContainerPorts: []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}}},
 	})
 
 	if got, want := tupleElements(t, c, findSetByComment(t, c, nftState.filter, "", "ports_0_tcp_named4")), []string{"10.1.1.1:9090", "10.1.1.2:8080"}; !slices.Equal(got, want) {
@@ -302,7 +301,7 @@ func TestEgressNamedPortTupleRulesSurviveCleanup(t *testing.T) {
 
 	http := intstr.FromString("http")
 	http8080 := []corev1.ContainerPort{{Name: "http", ContainerPort: 8080}}
-	peers := map[string]*controllers.PodInfo{"10.1.1.1": {ContainerPorts: http8080}, "fd00::5": {ContainerPorts: http8080}}
+	peers := map[netip.Addr]*controllers.PodInfo{netip.MustParseAddr("10.1.1.1"): {ContainerPorts: http8080}, netip.MustParseAddr("fd00::5"): {ContainerPorts: http8080}}
 	for round := 1; round <= 2; round++ {
 		if err := nftState.applyPolicyPortsRules(nftState.egressChain.Name, nftState.egressChain, "ns/p", []multiv1beta1.MultiNetworkPolicyPort{{Port: &http}}, 0, namedPortTargets{peers: peers}); err != nil {
 			t.Fatalf("round %d: applyPolicyPortsRules(): %v", round, err)
@@ -423,7 +422,11 @@ func TestEgressNamedPortPeers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		got := slices.Sorted(maps.Keys(peers))
+		var got []string
+		for addr := range peers {
+			got = append(got, addr.String())
+		}
+		slices.Sort(got)
 		if !slices.Equal(got, tc.want) {
 			t.Errorf("%s: peers = %v, want %v", tc.name, got, tc.want)
 		}

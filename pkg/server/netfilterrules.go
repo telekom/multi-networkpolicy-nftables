@@ -1548,7 +1548,7 @@ func (n *nftState) applyPolicyPeersRulesSelector(ctx context.Context, deps contr
 
 	podIntfIPs := make([]string, 0, len(peerPods))
 	for ip := range peerPods {
-		podIntfIPs = append(podIntfIPs, ip)
+		podIntfIPs = append(podIntfIPs, ip.String())
 	}
 
 	if err := n.addIPRules(chainName, podIntfIPs, chain, policyName, peer, peerIndex); err != nil {
@@ -1562,7 +1562,7 @@ func (n *nftState) applyPolicyPeersRulesSelector(ctx context.Context, deps contr
 // on the policy networks. A peer without a namespaceSelector matches pods in
 // policyNamespace only. IPs of the selected pod itself are left out.
 func selectorPeerPods(ctx context.Context, deps controllers.PolicyDeps, peer multiv1beta1.MultiNetworkPolicyPeer, policyNamespace string,
-	podInfo *controllers.PodInfo, policyNetworks []string) (map[string]*controllers.PodInfo, error) {
+	podInfo *controllers.PodInfo, policyNetworks []string) (map[netip.Addr]*controllers.PodInfo, error) {
 	if peer.PodSelector != nil {
 		klog.V(8).Infof("applying peers rules with pod selector: %s", peer.PodSelector.String())
 	} else {
@@ -1605,7 +1605,7 @@ func selectorPeerPods(ctx context.Context, deps controllers.PolicyDeps, peer mul
 	}
 
 	// Collect peer IPs, excluding protected IPs
-	peerPods := make(map[string]*controllers.PodInfo)
+	peerPods := make(map[netip.Addr]*controllers.PodInfo)
 	for _, sPod := range pods {
 		// Like NetworkPolicy: a peer without a namespaceSelector selects pods
 		// in the policy's own namespace only.
@@ -1632,7 +1632,7 @@ func selectorPeerPods(ctx context.Context, deps controllers.PolicyDeps, peer mul
 			}
 			for _, ip := range sPodIntf.IPs {
 				if _, isProtected := protectedIPs[ip]; !isProtected {
-					peerPods[ip.String()] = sPodinfo
+					peerPods[ip] = sPodinfo
 				}
 			}
 		}

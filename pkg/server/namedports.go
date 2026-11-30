@@ -59,7 +59,7 @@ const (
 // egress.
 type namedPortTargets struct {
 	local []v1.ContainerPort
-	peers map[string]*controllers.PodInfo
+	peers map[netip.Addr]*controllers.PodInfo
 }
 
 // namedPortTupleKey identifies one concatenated set of egress named-port tuples.
@@ -155,16 +155,11 @@ func resolveRuleNamedPorts(policyName, chainName string, ports []multiv1beta1.Mu
 
 // addNamedPortTuples adds a (peer address . port) element for every peer pod
 // on which name resolves, and reports whether it resolved on any.
-func addNamedPortTuples(tuples map[namedPortTupleKey]map[string]nftables.SetElement, peers map[string]*controllers.PodInfo, name string, proto v1.Protocol) bool {
+func addNamedPortTuples(tuples map[namedPortTupleKey]map[string]nftables.SetElement, peers map[netip.Addr]*controllers.PodInfo, name string, proto v1.Protocol) bool {
 	found := false
-	for ip, peer := range peers {
+	for addr, peer := range peers {
 		num, ok := resolveNamedPort(peer.ContainerPorts, name, proto)
 		if !ok {
-			continue
-		}
-		addr, err := netip.ParseAddr(ip)
-		if err != nil {
-			klog.Errorf("cannot parse peer address %q: %v", ip, err)
 			continue
 		}
 		addr = addr.Unmap()
@@ -186,7 +181,7 @@ func addNamedPortTuples(tuples map[namedPortTupleKey]map[string]nftables.SetElem
 // without peers allows all destinations, so its named ports resolve against
 // all pods. IPBlock peers have no container ports and are left out.
 func egressNamedPortPeers(ctx context.Context, deps controllers.PolicyDeps, rule multiv1beta1.MultiNetworkPolicyEgressRule, policyNamespace string,
-	podInfo *controllers.PodInfo, policyNetworks []string) (map[string]*controllers.PodInfo, error) {
+	podInfo *controllers.PodInfo, policyNetworks []string) (map[netip.Addr]*controllers.PodInfo, error) {
 	if !slices.ContainsFunc(rule.Ports, func(p multiv1beta1.MultiNetworkPolicyPort) bool { return namedPortName(p) != "" }) {
 		return nil, nil
 	}
@@ -194,7 +189,7 @@ func egressNamedPortPeers(ctx context.Context, deps controllers.PolicyDeps, rule
 	if len(peers) == 0 {
 		peers = []multiv1beta1.MultiNetworkPolicyPeer{{NamespaceSelector: &metav1.LabelSelector{}}}
 	}
-	all := make(map[string]*controllers.PodInfo)
+	all := make(map[netip.Addr]*controllers.PodInfo)
 	for _, peer := range peers {
 		// An IPBlock takes precedence over selectors in the same peer, as in
 		// applyPolicyPeersRules; its pods must not widen the CIDR.
