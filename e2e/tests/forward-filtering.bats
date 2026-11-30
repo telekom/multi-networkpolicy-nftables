@@ -32,12 +32,12 @@ teardown_file() {
 	teardown_file_common
 }
 
-@test "forward chain classifies both directions by pod interface" {
+@test "forward chains classify both directions by pod interface" {
 	run kubectl -n test-forward-filtering exec pod-router -- sh -c \
-		"nft list chain inet multi-networkpolicy-filter forward | grep -q 'iifname @pod_interfaces .*multi-ingress'"
+		"nft list chain inet multi-networkpolicy-filter forward-ingress | grep -q 'iifname @pod_interfaces .*multi-ingress'"
 	[ "$status" -eq "0" ]
 	run kubectl -n test-forward-filtering exec pod-router -- sh -c \
-		"nft list chain inet multi-networkpolicy-filter forward | grep -q 'oifname @pod_interfaces .*multi-egress'"
+		"nft list chain inet multi-networkpolicy-filter forward-egress | grep -q 'oifname @pod_interfaces .*multi-egress'"
 	[ "$status" -eq "0" ]
 }
 
@@ -53,14 +53,26 @@ teardown_file() {
 	[ "$status" -eq "0" ]
 }
 
-@test "egress policy on the outbound interface applies after ingress allowed the packet" {
+@test "client from --allow-src-prefix reaches the server through the routing pod" {
+	run retry_until_allow 30 kubectl -n test-forward-filtering exec pod-client-c -- \
+		sh -c "echo x | nc -w 1 ${server_net1} 5555"
+	[ "$status" -eq "0" ]
+}
+
+@test "egress policy on the outbound interface applies after ingress accepted the packet" {
 	kubectl apply -f forward-filtering-deny-egress.yml
 	wait_for_nft_rules "test-forward-filtering" "pod-router" "testnetwork-policy-forward-deny-egress"
 
-	run retry_until_deny 30 kubectl -n test-forward-filtering exec pod-client-a -- \
-		sh -c "echo x | nc -w 1 ${server_net1} 5555"
+	# pod-client-a is allowed by the ingress policy, pod-client-c is accepted
+	# by --allow-src-prefix in multi-ingress-common.
+	local failed=0
+	for client in pod-client-a pod-client-c; do
+		run retry_until_deny 30 kubectl -n test-forward-filtering exec "${client}" -- \
+			sh -c "echo x | nc -w 1 ${server_net1} 5555"
+		[ "$status" -eq "0" ] || failed=1
+	done
 	kubectl delete --wait -f forward-filtering-deny-egress.yml
-	[ "$status" -eq "0" ]
+	[ "$failed" -eq "0" ]
 }
 
 @test "forwarded traffic is not filtered once forward filtering is disabled" {

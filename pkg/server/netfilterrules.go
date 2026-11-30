@@ -70,8 +70,11 @@ type nftState struct {
 	// Common Chains
 	input      *nftables.Chain
 	output     *nftables.Chain
-	forward    *nftables.Chain
 	prerouting *nftables.Chain
+
+	// forward hook, only with forward filtering; see bootstrapNetfilterChains
+	forwardIngress *nftables.Chain
+	forwardEgress  *nftables.Chain
 
 	// multi-networkpolicy chains
 	ingressChain       *nftables.Chain
@@ -171,20 +174,34 @@ func bootstrapNetfilterChains(nftState *nftState, cfg controllers.CommonRuleConf
 	}); err != nil {
 		return fmt.Errorf("failed to create output chain: %w", err)
 	}
-	// nft add chain inet filter forward { type filter hook forward priority 0 \; }
+	// nft add chain inet filter forward-ingress { type filter hook forward priority 0 \; }
+	// nft add chain inet filter forward-egress { type filter hook forward priority 1 \; }
 	// Only created when forward filtering is enabled: with sandboxed runtimes such as
 	// Kata Containers using the l3forwarding networking model, pod traffic is routed
 	// between the CNI interface and the VM-side device inside the pod netns and thus
 	// never traverses input/output.
+	// Ingress and egress get a base chain each, because a packet can be both: an
+	// accept verdict ends only the base chain it is reached from, so an accept in
+	// multi-ingress-common (e.g. --allow-src-prefix) still leaves the packet to
+	// the egress chain, which runs second by priority.
 	if cfg.EnableForwardFiltering {
-		if nftState.forward, err = nftState.addChain(&nftables.Chain{
-			Name:     "forward",
+		if nftState.forwardIngress, err = nftState.addChain(&nftables.Chain{
+			Name:     forwardIngressChain,
 			Table:    nftState.filter,
 			Hooknum:  nftables.ChainHookForward,
 			Priority: nftables.ChainPriorityFilter,
 			Type:     nftables.ChainTypeFilter,
 		}); err != nil {
-			return fmt.Errorf("failed to create forward chain: %w", err)
+			return fmt.Errorf("failed to create %s chain: %w", forwardIngressChain, err)
+		}
+		if nftState.forwardEgress, err = nftState.addChain(&nftables.Chain{
+			Name:     forwardEgressChain,
+			Table:    nftState.filter,
+			Hooknum:  nftables.ChainHookForward,
+			Priority: nftables.ChainPriorityRef(*nftables.ChainPriorityFilter + 1),
+			Type:     nftables.ChainTypeFilter,
+		}); err != nil {
+			return fmt.Errorf("failed to create %s chain: %w", forwardEgressChain, err)
 		}
 	}
 	// nft add chain inet filter prerouting { type filter hook prerouting priority 0 \; }
@@ -586,20 +603,20 @@ func bootstrapNetfilterRules(nft *nftables.Conn, cfg controllers.CommonRuleConfi
 	// classified by the same pod interface set as input/output: a packet entering
 	// the netns on a pod interface is pod ingress, a packet leaving the netns on a
 	// pod interface is pod egress. A packet whose input and output interfaces are
-	// both pod interfaces is checked against ingress first and egress second,
-	// unless an accept in a common chain (conntrack, ICMP, --allow-src-prefix)
-	// ends the evaluation early. The egress jump clears the match bits that an
-	// allowing ingress policy left in the mark; otherwise the mark checks in
-	// multi-egress would return before its drop.
+	// both pod interfaces passes ingress in forward-ingress and then egress in
+	// forward-egress. The egress jump clears the match bits that an allowing
+	// ingress policy left in the mark; otherwise the mark checks in multi-egress
+	// would return before its drop.
 	if cfg.EnableForwardFiltering {
 		for _, jump := range []struct {
 			comment   string
 			key       expr.MetaKey
+			from      *nftables.Chain
 			target    *nftables.Chain
 			clearMark bool
 		}{
-			{forwardIngressInterfaceFilterComment, expr.MetaKeyIIFNAME, nftState.ingressChain, false},
-			{forwardEgressInterfaceFilterComment, expr.MetaKeyOIFNAME, nftState.egressChain, true},
+			{forwardIngressInterfaceFilterComment, expr.MetaKeyIIFNAME, nftState.forwardIngress, nftState.ingressChain, false},
+			{forwardEgressInterfaceFilterComment, expr.MetaKeyOIFNAME, nftState.forwardEgress, nftState.egressChain, true},
 		} {
 			exprs := []expr.Any{
 				&expr.Meta{Key: jump.key, Register: 0x1},
@@ -615,7 +632,7 @@ func bootstrapNetfilterRules(nft *nftables.Conn, cfg controllers.CommonRuleConfi
 			exprs = append(exprs, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictJump, Chain: jump.target.Name})
 			if _, err := nftState.updateRule(&nftables.Rule{
 				Table:    nftState.filter,
-				Chain:    nftState.forward,
+				Chain:    jump.from,
 				UserData: userDataComment(jump.comment),
 				Exprs:    exprs,
 			}, nft.AddRule, false); err != nil {

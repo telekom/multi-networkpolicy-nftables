@@ -152,6 +152,32 @@ spec:
     securityContext:
       privileged: true
 ---
+# pod-client-c is not allowed by the policy. The suite starts the daemon with
+# --allow-src-prefix=2.2.40.13/32, so multi-ingress-common accepts its traffic.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-client-c
+  namespace: test-forward-filtering
+  annotations:
+    k8s.v1.cni.cncf.io/networks: '[{
+      "name": "macvlan1-forward",
+      "namespace": "default",
+      "ips": ["2.2.40.13/24"]
+      }]'
+  labels:
+    app: test-forward-filtering
+    name: pod-client-c
+spec:
+  terminationGracePeriodSeconds: 0
+  containers:
+  - name: macvlan-worker1
+    image: localhost:5000/multi-networkpolicy-nftables:e2e-test
+    imagePullPolicy: Never
+    command: ["sh", "-c", "ip route replace 2.2.41.0/24 via 2.2.40.254 dev net1 && sleep infinity"]
+    securityContext:
+      privileged: true
+---
 # MultiNetworkPolicy
 # The policy targets the routing pod and only accepts traffic originating from
 # pod-client-a. Because the routing pod never receives this traffic locally, it

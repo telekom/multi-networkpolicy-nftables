@@ -42,9 +42,10 @@ cluster; instead a routing pod attached to two macvlan networks forwards traffic
 between clients and a server, which exercises the same nftables `forward` hook in the
 pod network namespace.
 
-The suite patches `--enable-forward-filtering` into the DaemonSet during
-`setup_file` and removes it again in `teardown_file`, so it can be run together with
-all other suites (`./run_all_tests.sh`) or on its own:
+The suite patches `--enable-forward-filtering` and an `--allow-src-prefix` for one
+client into the DaemonSet during `setup_file` and removes them again in
+`teardown_file`, so it can be run together with all other suites
+(`./run_all_tests.sh`) or on its own:
 
 ```
 $ ./run_single_test.sh forward-filtering
