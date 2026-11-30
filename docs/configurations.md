@@ -177,6 +177,10 @@ the pod network namespace, i.e. they traverse the `forward` hook and never
 --enable-forward-filtering
 ```
 
+Kata offers `l3forwarding` only in its Rust runtime (`runtime-rs`), where it is
+experimental. The Go runtime supports `macvtap`, `tcfilter` and `none` only, so
+the flag has no effect on its pods.
+
 With the flag enabled, an additional `forward` base chain is created in the
 pod's `multi-networkpolicy-filter` table. Direction is classified with the same
 pod interface set used by `input`/`output`: a packet entering the namespace on a
