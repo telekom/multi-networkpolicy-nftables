@@ -17,14 +17,12 @@ limitations under the License.
 package server
 
 import (
-	"cmp"
 	"context"
 	"fmt"
 	"math"
 	"net"
 	"net/netip"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 
@@ -33,11 +31,11 @@ import (
 	"github.com/google/nftables/expr"
 	multiv1beta1 "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/apis/k8s.cni.cncf.io/v1beta1"
 	"github.com/telekom/multi-networkpolicy-nftables/pkg/controllers"
-	"golang.org/x/sys/unix"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 )
 
 // Named ports resolve like in Kubernetes NetworkPolicy: against the container
@@ -62,43 +60,24 @@ type namedPortTargets struct {
 	peers map[netip.Addr]*controllers.PodInfo
 }
 
-// namedPortTupleKey identifies one concatenated set of egress named-port tuples.
+// namedPortTupleKey identifies one concatenated set of egress named-port
+// tuples: the L4 protocol of the port and the L3 family of the peer address
+// (nftables.TableFamilyIPv4 or nftables.TableFamilyIPv6).
 type namedPortTupleKey struct {
-	proto v1.Protocol
-	v6    bool
-}
-
-func compareNamedPortTupleKeys(a, b namedPortTupleKey) int {
-	if c := cmp.Compare(a.proto, b.proto); c != 0 {
-		return c
-	}
-	if a.v6 == b.v6 {
-		return 0
-	}
-	if a.v6 {
-		return 1
-	}
-	return -1
+	proto  v1.Protocol
+	family nftables.TableFamily
 }
 
 // namedPortName returns the name of a named port, or "" for a numeric or
 // absent port. A numeric string such as "8080" is a numeric port.
 func namedPortName(port multiv1beta1.MultiNetworkPolicyPort) string {
-	if port.Port == nil || port.Port.Type != intstr.String {
+	if port.Port == nil {
 		return ""
 	}
-	if _, err := strconv.Atoi(port.Port.StrVal); err == nil {
-		return ""
+	if p := intstr.Parse(port.Port.String()); p.Type == intstr.String {
+		return p.StrVal
 	}
-	return port.Port.StrVal
-}
-
-// portProtocol returns the protocol of a policy port; it defaults to TCP.
-func portProtocol(port multiv1beta1.MultiNetworkPolicyPort) v1.Protocol {
-	if port.Protocol != nil {
-		return *port.Protocol
-	}
-	return v1.ProtocolTCP
+	return ""
 }
 
 // resolveNamedPort returns the number of the container port with the given
@@ -133,7 +112,8 @@ func resolveRuleNamedPorts(policyName, chainName string, ports []multiv1beta1.Mu
 			continue
 		}
 		hasNamed = true
-		proto := portProtocol(port)
+		// The protocol defaults to TCP, as in NetworkPolicy.
+		proto := ptr.Deref(port.Protocol, v1.ProtocolTCP)
 		if !isIngressChain(chainName) {
 			if !addNamedPortTuples(tuples, targets.peers, name, proto) {
 				logUnresolvedNamedPort(policyName, chainName, name, proto)
@@ -166,7 +146,10 @@ func addNamedPortTuples(tuples map[namedPortTupleKey]map[string]nftables.SetElem
 		// inet_service is 2 bytes, padded to the 4-byte register.
 		elemKey := append(addr.AsSlice(), binaryutil.BigEndian.PutUint16(num)...)
 		elemKey = append(elemKey, 0, 0)
-		key := namedPortTupleKey{proto: proto, v6: addr.Is6()}
+		key := namedPortTupleKey{proto: proto, family: nftables.TableFamilyIPv4}
+		if addr.Is6() {
+			key.family = nftables.TableFamilyIPv6
+		}
 		if tuples[key] == nil {
 			tuples[key] = make(map[string]nftables.SetElement)
 		}
@@ -231,10 +214,10 @@ func logUnresolvedNamedPort(policyName, chainName, name string, proto v1.Protoco
 func (n *nftState) applyNamedPortTupleRule(portsName string, chain *nftables.Chain, policyName string, key namedPortTupleKey, elements []nftables.SetElement) error {
 	suffix, unixProto := getProtocolInfo(key.proto)
 	addrType, family := nftables.TypeIPAddr, "4"
-	nfProto, addrOffset, addrLen, portReg := uint8(unix.NFPROTO_IPV4), IPv4OffSet+net.IPv4len, uint32(net.IPv4len), uint32(regTuplePortV4)
-	if key.v6 {
+	addrOffset, addrLen, portReg := IPv4OffSet+net.IPv4len, uint32(net.IPv4len), uint32(regTuplePortV4)
+	if key.family == nftables.TableFamilyIPv6 {
 		addrType, family = nftables.TypeIP6Addr, "6"
-		nfProto, addrOffset, addrLen, portReg = uint8(unix.NFPROTO_IPV6), IPv6OffSet+net.IPv6len, uint32(net.IPv6len), uint32(regTuplePortV6)
+		addrOffset, addrLen, portReg = IPv6OffSet+net.IPv6len, uint32(net.IPv6len), uint32(regTuplePortV6)
 	}
 
 	setName := nftNameWithSuffix(getSetName(portsName), "_", suffix+"_named"+family)
@@ -254,7 +237,7 @@ func (n *nftState) applyNamedPortTupleRule(portsName string, chain *nftables.Cha
 		UserData: userDataComment(fmt.Sprintf("policy:%s, name:%s, named-port-set:%s", policyName, portsName, set.Name)),
 		Exprs: []expr.Any{
 			&expr.Meta{Key: expr.MetaKeyNFPROTO, Register: 0x1},
-			&expr.Cmp{Op: expr.CmpOpEq, Register: 0x1, Data: []byte{nfProto}},
+			&expr.Cmp{Op: expr.CmpOpEq, Register: 0x1, Data: []byte{byte(key.family)}},
 			&expr.Meta{Key: expr.MetaKeyL4PROTO, Register: 0x1},
 			&expr.Cmp{Op: expr.CmpOpEq, Register: 0x1, Data: unixProto},
 			&expr.Payload{DestRegister: regTupleAddr, Base: expr.PayloadBaseNetworkHeader, Offset: addrOffset, Len: addrLen},

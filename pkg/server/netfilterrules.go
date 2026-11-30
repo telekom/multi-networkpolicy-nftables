@@ -2073,7 +2073,9 @@ func (n *nftState) applyPolicyPortsRules(chainName string, chain *nftables.Chain
 		}
 	}
 
-	for _, key := range slices.SortedFunc(maps.Keys(tuples), compareNamedPortTupleKeys) {
+	for _, key := range slices.SortedFunc(maps.Keys(tuples), func(a, b namedPortTupleKey) int {
+		return cmp.Or(cmp.Compare(a.proto, b.proto), cmp.Compare(a.family, b.family))
+	}) {
 		if err := n.applyNamedPortTupleRule(portsName, portChain, policyName, key, slices.Collect(maps.Values(tuples[key]))); err != nil {
 			return err
 		}
