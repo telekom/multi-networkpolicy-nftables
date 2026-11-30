@@ -72,6 +72,10 @@ type nftState struct {
 	output     *nftables.Chain
 	prerouting *nftables.Chain
 
+	// forward hook, only with forward filtering; see bootstrapNetfilterChains
+	forwardIngress *nftables.Chain
+	forwardEgress  *nftables.Chain
+
 	// multi-networkpolicy chains
 	ingressChain       *nftables.Chain
 	egressChain        *nftables.Chain
@@ -145,7 +149,7 @@ func nftNameWithSuffix(base, separator, suffix string) string {
 	return truncateNftName(base, nftNameMaxLen-suffixLen) + sanitizedSeparator + sanitizedSuffix
 }
 
-func bootstrapNetfilterChains(nftState *nftState) error {
+func bootstrapNetfilterChains(nftState *nftState, cfg controllers.CommonRuleConfig) error {
 	// the netfilter hook system
 	// ref: https://wiki.nftables.org/wiki-nftables/index.php/Netfilter_hooks
 	// Create our chains if they don't already exist
@@ -169,6 +173,36 @@ func bootstrapNetfilterChains(nftState *nftState) error {
 		Type:     nftables.ChainTypeFilter,
 	}); err != nil {
 		return fmt.Errorf("failed to create output chain: %w", err)
+	}
+	// nft add chain inet filter forward-ingress { type filter hook forward priority 0 \; }
+	// nft add chain inet filter forward-egress { type filter hook forward priority 1 \; }
+	// Only created when forward filtering is enabled: with sandboxed runtimes such as
+	// Kata Containers using the l3forwarding networking model, pod traffic is routed
+	// between the CNI interface and the VM-side device inside the pod netns and thus
+	// never traverses input/output.
+	// Ingress and egress get a base chain each, because a packet can be both: an
+	// accept verdict ends only the base chain it is reached from, so an accept in
+	// multi-ingress-common (e.g. --allow-src-prefix) still leaves the packet to
+	// the egress chain, which runs second by priority.
+	if cfg.EnableForwardFiltering {
+		if nftState.forwardIngress, err = nftState.addChain(&nftables.Chain{
+			Name:     forwardIngressChain,
+			Table:    nftState.filter,
+			Hooknum:  nftables.ChainHookForward,
+			Priority: nftables.ChainPriorityFilter,
+			Type:     nftables.ChainTypeFilter,
+		}); err != nil {
+			return fmt.Errorf("failed to create %s chain: %w", forwardIngressChain, err)
+		}
+		if nftState.forwardEgress, err = nftState.addChain(&nftables.Chain{
+			Name:     forwardEgressChain,
+			Table:    nftState.filter,
+			Hooknum:  nftables.ChainHookForward,
+			Priority: nftables.ChainPriorityRef(*nftables.ChainPriorityFilter + 1),
+			Type:     nftables.ChainTypeFilter,
+		}); err != nil {
+			return fmt.Errorf("failed to create %s chain: %w", forwardEgressChain, err)
+		}
 	}
 	// nft add chain inet filter prerouting { type filter hook prerouting priority 0 \; }
 	if nftState.prerouting, err = nftState.addChain(&nftables.Chain{
@@ -447,7 +481,7 @@ func ruleReferencesChain(rule *nftables.Rule, chainName string) bool {
 	return false
 }
 
-func bootstrapNetfilterRules(nft *nftables.Conn, podInfo *controllers.PodInfo) (*nftState, error) {
+func bootstrapNetfilterRules(nft *nftables.Conn, cfg controllers.CommonRuleConfig, podInfo *controllers.PodInfo) (*nftState, error) {
 	if podInfo == nil || len(podInfo.Interfaces) == 0 {
 		return nil, fmt.Errorf("podInfo or podInfo.Interfaces is nil/empty")
 	}
@@ -482,7 +516,7 @@ func bootstrapNetfilterRules(nft *nftables.Conn, podInfo *controllers.PodInfo) (
 		chains: make(map[string]*nftables.Chain),
 	}
 
-	if err := bootstrapNetfilterChains(nftState); err != nil {
+	if err := bootstrapNetfilterChains(nftState, cfg); err != nil {
 		return nil, err
 	}
 
@@ -563,6 +597,48 @@ func bootstrapNetfilterRules(nft *nftables.Conn, podInfo *controllers.PodInfo) (
 
 	if _, err := nftState.updateRule(filterOutputRule, nft.InsertRule, false); err != nil {
 		return nftState, fmt.Errorf("failed to install rule: %w", err)
+	}
+
+	// Traffic that is forwarded through the pod netns (Kata l3forwarding) is
+	// classified by the same pod interface set as input/output: a packet entering
+	// the netns on a pod interface is pod ingress, a packet leaving the netns on a
+	// pod interface is pod egress. A packet whose input and output interfaces are
+	// both pod interfaces passes ingress in forward-ingress and then egress in
+	// forward-egress. The egress jump clears the match bits that an allowing
+	// ingress policy left in the mark; otherwise the mark checks in multi-egress
+	// would return before its drop.
+	if cfg.EnableForwardFiltering {
+		for _, jump := range []struct {
+			comment   string
+			key       expr.MetaKey
+			from      *nftables.Chain
+			target    *nftables.Chain
+			clearMark bool
+		}{
+			{forwardIngressInterfaceFilterComment, expr.MetaKeyIIFNAME, nftState.forwardIngress, nftState.ingressChain, false},
+			{forwardEgressInterfaceFilterComment, expr.MetaKeyOIFNAME, nftState.forwardEgress, nftState.egressChain, true},
+		} {
+			exprs := []expr.Any{
+				&expr.Meta{Key: jump.key, Register: 0x1},
+				&expr.Lookup{
+					SetName:        nftState.interfaceFilterSet.Name,
+					SetID:          nftState.interfaceFilterSet.ID,
+					SourceRegister: 0x1,
+				},
+			}
+			if jump.clearMark {
+				exprs = append(exprs, clearMatchMark()...)
+			}
+			exprs = append(exprs, &expr.Counter{}, &expr.Verdict{Kind: expr.VerdictJump, Chain: jump.target.Name})
+			if _, err := nftState.updateRule(&nftables.Rule{
+				Table:    nftState.filter,
+				Chain:    jump.from,
+				UserData: userDataComment(jump.comment),
+				Exprs:    exprs,
+			}, nft.AddRule, false); err != nil {
+				return nftState, fmt.Errorf("failed to install rule: %w", err)
+			}
+		}
 	}
 
 	if err := nftState.updateSet(nftState.interfaceNatSet, interfaceSetElements); err != nil {
@@ -1268,20 +1344,25 @@ func (n *nftState) applyMarkReset(policyChainName string, policyChain *nftables.
 		Table:    n.filter,
 		Chain:    policyChain,
 		UserData: userDataComment(fmt.Sprintf("policy:%s, name:%s ingress:%d: reset", policyName, policyChainName, index)),
-		Exprs: []expr.Any{
-			&expr.Meta{Key: expr.MetaKeyMARK, Register: 0x1},
-			&expr.Bitwise{
-				SourceRegister: 0x1,
-				DestRegister:   0x1,
-				Len:            4,
-				Mask:           binaryutil.NativeEndian.PutUint32(^matchRuleMark), // 0xfffcffff
-				Xor:            binaryutil.NativeEndian.PutUint32(zeroRuleMark),
-			},
-			&expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: 0x1},
-			&expr.Counter{},
-		},
+		Exprs:    append(clearMatchMark(), &expr.Counter{}),
 	}, n.nft.AddRule, false)
 	return err
+}
+
+// clearMatchMark returns the expressions that clear the port and peer match
+// bits of the packet mark: meta mark set meta mark & 0xfffcffff.
+func clearMatchMark() []expr.Any {
+	return []expr.Any{
+		&expr.Meta{Key: expr.MetaKeyMARK, Register: 0x1},
+		&expr.Bitwise{
+			SourceRegister: 0x1,
+			DestRegister:   0x1,
+			Len:            4,
+			Mask:           binaryutil.NativeEndian.PutUint32(^matchRuleMark), // 0xfffcffff
+			Xor:            binaryutil.NativeEndian.PutUint32(zeroRuleMark),
+		},
+		&expr.Meta{Key: expr.MetaKeyMARK, SourceRegister: true, Register: 0x1},
+	}
 }
 
 // Check if we matched something and do a early return

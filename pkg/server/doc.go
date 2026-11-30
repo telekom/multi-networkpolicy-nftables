@@ -47,6 +47,16 @@ const (
 
 	allowConntrackRuleName = "allow-conntracked"
 
+	// forwardIngressChain and forwardEgressChain are the base chains on the
+	// forward hook that exist while forward filtering is enabled.
+	forwardIngressChain = "forward-ingress"
+	forwardEgressChain  = "forward-egress"
+
+	// forwardIngressInterfaceFilterComment/forwardEgressInterfaceFilterComment
+	// identify the jump rule in each of them.
+	forwardIngressInterfaceFilterComment = "forward-ingress-interface-filter"
+	forwardEgressInterfaceFilterComment  = "forward-egress-interface-filter"
+
 	common                   = "common"
 	destinationAddressSuffix = "daddrs"
 	sourceAddressSuffix      = "saddrs"

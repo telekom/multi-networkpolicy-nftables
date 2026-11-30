@@ -18,10 +18,13 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/netip"
+	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -124,7 +127,7 @@ func TestBootstrap(t *testing.T) {
 		},
 	}
 
-	_, err := bootstrapNetfilterRules(c, podMockInfo)
+	_, err := bootstrapNetfilterRules(c, controllers.CommonRuleConfig{}, podMockInfo)
 	if err != nil {
 		t.Fatalf("bootstrapNetfilterRules() failed: %v", err)
 	}
@@ -285,7 +288,7 @@ func TestApplyCommonChainRules(t *testing.T) {
 			{InterfaceName: "eth2", IPs: []netip.Addr{netip.MustParseAddr("10.0.0.0")}},
 		},
 	}
-	nftState, err := bootstrapNetfilterRules(c, podMockInfo)
+	nftState, err := bootstrapNetfilterRules(c, controllers.CommonRuleConfig{}, podMockInfo)
 	if err != nil {
 		t.Fatalf("bootstrapNetfilterRules() failed: %v", err)
 	}
@@ -1715,7 +1718,7 @@ func prepareEnv(c *nftables.Conn, createServer bool) (*nftState, string, *testPo
 		},
 	}
 
-	nftState, err := bootstrapNetfilterRules(c, podMockInfo)
+	nftState, err := bootstrapNetfilterRules(c, controllers.CommonRuleConfig{}, podMockInfo)
 	if err != nil {
 		return nil, "", nil, podMockInfo, fmt.Errorf("bootstrapNetfilterRules() failed: %w", err)
 	}
@@ -2141,7 +2144,7 @@ func TestFindRuleReturnsFirstMatch(t *testing.T) {
 			{InterfaceName: "eth0", IPs: []netip.Addr{netip.MustParseAddr("10.0.0.1")}},
 		},
 	}
-	state, err := bootstrapNetfilterRules(c, podMockInfo)
+	state, err := bootstrapNetfilterRules(c, controllers.CommonRuleConfig{}, podMockInfo)
 	if err != nil {
 		t.Fatalf("bootstrapNetfilterRules() failed: %v", err)
 	}
@@ -2498,5 +2501,286 @@ func TestIPBlockExceptEdit(t *testing.T) {
 		if got := prefixIntervals(t, c, nftState.filter, exceptSetName(nftState.ingressChain, protoIPv4, 0)); !slices.Equal(got, step.want) {
 			t.Errorf("%s: except intervals = %v, want %v", step.name, got, step.want)
 		}
+	}
+}
+
+// TestBootstrapForwardFiltering verifies that the forward hook is only wired up
+// when forward filtering is enabled, and that it classifies traffic with the same
+// pod interface set as the input/output chains.
+func TestBootstrapForwardFiltering(t *testing.T) {
+	podMockInfo := func() *controllers.PodInfo {
+		return &controllers.PodInfo{
+			Interfaces: []controllers.InterfaceInfo{
+				{NetattachName: "one", InterfaceName: "eth0", IPs: []netip.Addr{netip.MustParseAddr("10.0.0.0"), netip.MustParseAddr("fd00::")}},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		cfg         controllers.CommonRuleConfig
+		wantForward bool
+	}{
+		{name: "disabled", cfg: controllers.CommonRuleConfig{}, wantForward: false},
+		{name: "enabled", cfg: controllers.CommonRuleConfig{EnableForwardFiltering: true}, wantForward: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, newNS := nftest.OpenSystemConn(t, true, DEBUG)
+			defer nftest.CleanupSystemConn(t, newNS, DEBUG)
+			defer c.FlushRuleset()
+			defer c.CloseLasting()
+			c.FlushRuleset()
+
+			state, err := bootstrapNetfilterRules(c, tc.cfg, podMockInfo())
+			if err != nil {
+				t.Fatalf("bootstrapNetfilterRules() failed: %v", err)
+			}
+			if err := c.Flush(); err != nil {
+				t.Fatalf("Cannot flush %v", err)
+			}
+			// Like the first apply to a pod: cleanup must keep the jumps
+			// that look up pod_interfaces, which was created in the same batch.
+			if err := state.cleanup(); err != nil {
+				t.Fatalf("cleanup() failed: %v", err)
+			}
+
+			filterTable, err := c.ListTableOfFamily(FilterTableName, nftables.TableFamilyINet)
+			if err != nil {
+				t.Fatalf("c.ListTableOfFamily(%q) failed: %v", FilterTableName, err)
+			}
+			// One base chain per direction, ingress first: an accept in
+			// multi-ingress-common must not skip the egress chain. The
+			// egress jump must clear the match mark that ingress left.
+			for _, want := range []struct {
+				chain     string
+				priority  nftables.ChainPriority
+				comment   string
+				metaKey   expr.MetaKey
+				target    string
+				clearMark bool
+			}{
+				{forwardIngressChain, 0, forwardIngressInterfaceFilterComment, expr.MetaKeyIIFNAME, ingressChain, false},
+				{forwardEgressChain, 1, forwardEgressInterfaceFilterComment, expr.MetaKeyOIFNAME, egressChain, true},
+			} {
+				chain, err := c.ListChain(filterTable, want.chain)
+				if !tc.wantForward {
+					if !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("c.ListChain(%s) error = %v, want %v", want.chain, err, os.ErrNotExist)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("c.ListChain(%s) failed: %v", want.chain, err)
+				}
+				if chain.Hooknum == nil || *chain.Hooknum != *nftables.ChainHookForward {
+					t.Errorf("%s chain hook = %v, want %v", want.chain, chain.Hooknum, *nftables.ChainHookForward)
+				}
+				if chain.Priority == nil || *chain.Priority != want.priority {
+					t.Errorf("%s chain priority = %v, want %v", want.chain, chain.Priority, want.priority)
+				}
+
+				rules, err := c.GetRules(filterTable, chain)
+				if err != nil {
+					t.Fatalf("c.GetRules(%s) failed: %v", want.chain, err)
+				}
+				if len(rules) != 1 {
+					t.Fatalf("%s chain has %d rules, want 1", want.chain, len(rules))
+				}
+				rule := rules[0]
+				if comment, _ := userdata.GetString(rule.UserData, userdata.TypeComment); comment != want.comment {
+					t.Errorf("%s rule = %q, want %q", want.chain, comment, want.comment)
+				}
+				meta, ok := rule.Exprs[0].(*expr.Meta)
+				if !ok || meta.Key != want.metaKey {
+					t.Errorf("rule %q: first expr = %v, want meta key %v", want.comment, rule.Exprs[0], want.metaKey)
+				}
+				lookup, ok := rule.Exprs[1].(*expr.Lookup)
+				if !ok || lookup.SetName != podInterfacesName {
+					t.Errorf("rule %q: second expr = %v, want lookup on %q", want.comment, rule.Exprs[1], podInterfacesName)
+				}
+				verdict, ok := rule.Exprs[len(rule.Exprs)-1].(*expr.Verdict)
+				if !ok || verdict.Kind != expr.VerdictJump || verdict.Chain != want.target {
+					t.Errorf("rule %q: last expr = %v, want jump to %q", want.comment, rule.Exprs[len(rule.Exprs)-1], want.target)
+				}
+				setsMark := slices.ContainsFunc(rule.Exprs, func(e expr.Any) bool {
+					m, ok := e.(*expr.Meta)
+					return ok && m.Key == expr.MetaKeyMARK && m.SourceRegister
+				})
+				if setsMark != want.clearMark {
+					t.Errorf("rule %q: sets mark = %v, want %v", want.comment, setsMark, want.clearMark)
+				}
+			}
+		})
+	}
+}
+
+// TestForwardFilteringDisableRemovesChain checks that re-applying a pod with
+// forward filtering disabled removes the forward chains that an earlier apply
+// with the flag created, and keeps the input and output jumps.
+func TestForwardFilteringDisableRemovesChain(t *testing.T) {
+	c, newNS := nftest.OpenSystemConn(t, true, DEBUG)
+	defer nftest.CleanupSystemConn(t, newNS, DEBUG)
+	defer c.FlushRuleset()
+	defer c.CloseLasting()
+	c.FlushRuleset()
+
+	podMockInfo := &controllers.PodInfo{
+		Interfaces: []controllers.InterfaceInfo{
+			{NetattachName: "one", InterfaceName: "eth0", IPs: []netip.Addr{netip.MustParseAddr("10.0.0.1")}},
+		},
+	}
+	for _, enabled := range []bool{true, false} {
+		state, err := bootstrapNetfilterRules(c, controllers.CommonRuleConfig{EnableForwardFiltering: enabled}, podMockInfo)
+		if err != nil {
+			t.Fatalf("bootstrapNetfilterRules(enabled=%v) failed: %v", enabled, err)
+		}
+		if err := c.Flush(); err != nil {
+			t.Fatalf("flush (enabled=%v): %v", enabled, err)
+		}
+		if err := state.cleanup(); err != nil {
+			t.Fatalf("cleanup (enabled=%v): %v", enabled, err)
+		}
+	}
+
+	filterTable, err := c.ListTableOfFamily(FilterTableName, nftables.TableFamilyINet)
+	if err != nil {
+		t.Fatalf("c.ListTableOfFamily(%q) failed: %v", FilterTableName, err)
+	}
+	for _, name := range []string{forwardIngressChain, forwardEgressChain} {
+		if _, err := c.ListChain(filterTable, name); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("c.ListChain(%s) error = %v, want %v", name, err, os.ErrNotExist)
+		}
+	}
+	for _, name := range []string{"input", "output"} {
+		rules, err := c.GetRules(filterTable, &nftables.Chain{Name: name})
+		if err != nil {
+			t.Fatalf("c.GetRules(%s) failed: %v", name, err)
+		}
+		if len(rules) != 1 {
+			t.Errorf("%s chain has %d rules, want 1", name, len(rules))
+		}
+	}
+}
+
+// rulesetDump returns the chains with their rules and the sets with their
+// elements of all tables, keyed by "<table>/<name>". Handles are left out.
+func rulesetDump(t *testing.T, c *nftables.Conn) map[string][]string {
+	t.Helper()
+	dump := make(map[string][]string)
+	chains, err := c.ListChains()
+	if err != nil {
+		t.Fatalf("ListChains() failed: %v", err)
+	}
+	deref := func(v any) string {
+		if rv := reflect.ValueOf(v); rv.Kind() == reflect.Pointer && !rv.IsNil() {
+			return fmt.Sprintf("%+v", rv.Elem())
+		}
+		return "-"
+	}
+	for _, chain := range chains {
+		rules, err := c.GetRules(chain.Table, chain)
+		if err != nil {
+			t.Fatalf("GetRules(%s) failed: %v", chain.Name, err)
+		}
+		lines := []string{fmt.Sprintf("type %s hook %s priority %s", chain.Type, deref(chain.Hooknum), deref(chain.Priority))}
+		for _, rule := range rules {
+			line, _ := userdata.GetString(rule.UserData, userdata.TypeComment)
+			for _, e := range rule.Exprs {
+				line += fmt.Sprintf(" | %T%s", e, deref(e))
+			}
+			lines = append(lines, line)
+		}
+		dump[chain.Table.Name+"/"+chain.Name] = lines
+	}
+	tables, err := c.ListTables()
+	if err != nil {
+		t.Fatalf("ListTables() failed: %v", err)
+	}
+	for _, table := range tables {
+		sets, err := c.GetSets(table)
+		if err != nil {
+			t.Fatalf("GetSets(%s) failed: %v", table.Name, err)
+		}
+		for _, set := range sets {
+			elements, err := c.GetSetElements(set)
+			if err != nil {
+				t.Fatalf("GetSetElements(%s) failed: %v", set.Name, err)
+			}
+			lines := make([]string, 0, len(elements))
+			for _, e := range elements {
+				lines = append(lines, fmt.Sprintf("%x %v", e.Key, e.IntervalEnd))
+			}
+			slices.Sort(lines)
+			dump[table.Name+"/"+set.Name] = lines
+		}
+	}
+	return dump
+}
+
+// forwardFilteringScenario applies a pod with an ingress and egress policy and
+// every common rule option, and returns the resulting ruleset.
+func forwardFilteringScenario(t *testing.T, enableForwardFiltering bool) map[string][]string {
+	t.Helper()
+	c, newNS := nftest.OpenSystemConn(t, true, DEBUG)
+	defer nftest.CleanupSystemConn(t, newNS, DEBUG)
+	defer c.FlushRuleset()
+	defer c.CloseLasting()
+	c.FlushRuleset()
+
+	pod := NewFakePodWithNetAnnotation("testns1", "testpod1", "policy-net-1", "", nil)
+	podInfo := &controllers.PodInfo{Name: pod.Name, Namespace: pod.Namespace, Interfaces: []controllers.InterfaceInfo{{
+		NetattachName: "testns1/policy-net-1", InterfaceName: "net1", InterfaceType: "macvlan",
+		IPs: []netip.Addr{netip.MustParseAddr("10.1.1.1"), netip.MustParseAddr("fd00::1")}}}}
+	port := intstr.FromInt32(80)
+	peers := []multiv1beta1.MultiNetworkPolicyPeer{{IPBlock: &multiv1beta1.IPBlock{CIDR: "10.0.0.0/16", Except: []string{"10.0.1.0/24"}}}}
+	ports := []multiv1beta1.MultiNetworkPolicyPort{{Port: &port}}
+	policies := controllers.PolicyMap{types.NamespacedName{Namespace: "testns1", Name: "p"}: &multiv1beta1.MultiNetworkPolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "testns1", Name: "p", Annotations: map[string]string{PolicyNetworkAnnotation: "policy-net-1"}},
+		Spec: multiv1beta1.MultiNetworkPolicySpec{
+			PolicyTypes: []multiv1beta1.MultiPolicyType{multiv1beta1.PolicyTypeIngress, multiv1beta1.PolicyTypeEgress},
+			Ingress:     []multiv1beta1.MultiNetworkPolicyIngressRule{{Ports: ports, From: peers}},
+			Egress:      []multiv1beta1.MultiNetworkPolicyEgressRule{{Ports: ports, To: peers}},
+		},
+	}}
+	cfg := controllers.CommonRuleConfig{
+		AcceptICMP:             true,
+		AcceptICMPv6:           true,
+		AllowSrcPrefix:         []string{"10.9.0.0/24", "fe80::/10"},
+		AllowDstPrefix:         []string{"10.8.0.0/24", "ff00::/8"},
+		EnableForwardFiltering: enableForwardFiltering,
+	}
+	if err := ApplyPolicyRulesForPodAndFamily(context.Background(), newTestPolicyDeps(), cfg, policies, pod, podInfo, c); err != nil {
+		t.Fatalf("ApplyPolicyRulesForPodAndFamily() failed: %v", err)
+	}
+	return rulesetDump(t, c)
+}
+
+// TestForwardFilteringOnlyAddsForwardChains checks the opt-in guarantee of
+// --enable-forward-filtering: the flag adds the two forward base chains and
+// changes nothing else in the ruleset of a pod.
+func TestForwardFilteringOnlyAddsForwardChains(t *testing.T) {
+	off := forwardFilteringScenario(t, false)
+	on := forwardFilteringScenario(t, true)
+
+	for _, chain := range []string{forwardIngressChain, forwardEgressChain} {
+		key := FilterTableName + "/" + chain
+		if _, ok := off[key]; ok {
+			t.Errorf("chain %s exists without forward filtering", chain)
+		}
+		if _, ok := on[key]; !ok {
+			t.Errorf("chain %s is missing with forward filtering", chain)
+		}
+		delete(on, key)
+	}
+	if len(off) < 10 {
+		t.Fatalf("ruleset has only %d chains and sets, the scenario did not apply", len(off))
+	}
+	if !reflect.DeepEqual(on, off) {
+		for key := range on {
+			if !reflect.DeepEqual(on[key], off[key]) {
+				t.Errorf("%s differs with forward filtering:\n on: %q\noff: %q", key, on[key], off[key])
+			}
+		}
+		t.Errorf("forward filtering changed the ruleset outside the forward chains (%d entries with, %d without)", len(on), len(off))
 	}
 }

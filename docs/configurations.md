@@ -159,3 +159,69 @@ flag, check pods whose default network uses a plugin in `--network-plugins` and
 that are selected by policies for their secondary networks: their `eth0` is
 then isolated in the same direction. Allow what such pods still need on `eth0`,
 such as DNS and other cluster traffic, in a policy for the default network.
+
+#### Sandboxed runtimes that L3-forward pod traffic (e.g. Kata Containers)
+
+By default the controller filters traffic in the pod network namespace on the
+`input` and `output` hooks, which is where traffic terminates for regular
+runtimes such as runc.
+
+With sandboxed runtimes the workload runs inside a VM, so traffic is not
+delivered locally in the pod network namespace but passed on to a VM-side
+device. For Kata Containers with `internetworking_model = "l3forwarding"` the
+packets are L3-routed between the CNI interface and the VM-side device inside
+the pod network namespace, i.e. they traverse the `forward` hook and never
+`input`/`output`. Enable the `forward` hook on such nodes:
+
+```
+--enable-forward-filtering
+```
+
+Kata offers `l3forwarding` only in its Rust runtime (`runtime-rs`), where it is
+experimental, IPv4 only and limited to a single network interface per pod
+network namespace. The Go runtime supports `macvtap`, `tcfilter` and `none`
+only, so the flag has no effect on its pods.
+
+Because of the single interface, a Kata `l3forwarding` pod has no secondary
+networks: the interface to police is its primary one. Attach it from a
+net-attach-def with the `v1.multus-cni.io/default-network` annotation and
+enable both flags, see "Pods using a net-attach-def as their primary network"
+above:
+
+```
+--enable-default-network-filtering
+--enable-forward-filtering
+```
+
+The e2e suite has no Kata runtime. It covers the two flags separately: the
+`forward` hook with a pod that routes between two networks, and the primary
+interface with regular pods.
+
+With the flag enabled, two additional base chains on the `forward` hook are
+created in the pod's `multi-networkpolicy-filter` table: `forward-ingress` and,
+evaluated after it, `forward-egress`. Direction is classified with the same
+pod interface set used by `input`/`output`: a packet entering the namespace on a
+pod interface is treated as ingress, a packet leaving the namespace on a pod
+interface as egress. Policy, peer, port and conntrack handling are identical to
+the default path, since the `forward` hook is a regular netfilter hook with
+working connection tracking.
+
+Notes:
+
+* The flag is off by default and has no effect on pods that do not route
+  between their interfaces, which covers regular runc pods. It is safe to leave
+  it disabled on nodes without sandboxed runtimes. The flag applies to the
+  whole DaemonSet. After a restart with the flag off, the `forward-ingress`
+  and `forward-egress` chains are gone from every pod.
+* Enable it only on nodes that actually L3-forward pod traffic. On a node with
+  multi-homed pods that route between their own interfaces, enabling it makes
+  that routed traffic subject to network policies as well, which may drop
+  traffic that was previously unfiltered.
+* A packet that enters and leaves on pod interfaces, as in such a routing pod,
+  must pass both ingress policy on the interface it enters and egress policy on
+  the interface it leaves. `--allow-src-prefix` exempts it from ingress policy
+  only and `--allow-dst-prefix` from egress policy only, as on `input` and
+  `output`.
+* Kata's `tcfilter` networking model is **not** supported: TC `mirred redirect`
+  takes the packet before netfilter, so no nftables hook in the pod network
+  namespace sees the traffic.
