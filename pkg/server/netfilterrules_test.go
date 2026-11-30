@@ -2564,36 +2564,35 @@ func TestBootstrapForwardFiltering(t *testing.T) {
 			if err != nil {
 				t.Fatalf("c.GetRules(forward) failed: %v", err)
 			}
-			wantJumps := map[string]struct {
+			// Ingress must come first, see bootstrapNetfilterRules.
+			wantJumps := []struct {
+				comment string
 				metaKey expr.MetaKey
 				chain   string
 			}{
-				forwardIngressInterfaceFilterComment: {metaKey: expr.MetaKeyIIFNAME, chain: ingressChain},
-				forwardEgressInterfaceFilterComment:  {metaKey: expr.MetaKeyOIFNAME, chain: egressChain},
+				{forwardIngressInterfaceFilterComment, expr.MetaKeyIIFNAME, ingressChain},
+				{forwardEgressInterfaceFilterComment, expr.MetaKeyOIFNAME, egressChain},
 			}
-			for _, rule := range rules {
-				comment, _ := userdata.GetString(rule.UserData, userdata.TypeComment)
-				want, ok := wantJumps[comment]
-				if !ok {
-					t.Errorf("unexpected rule %q in forward chain", comment)
-					continue
+			if len(rules) != len(wantJumps) {
+				t.Fatalf("forward chain has %d rules, want %d", len(rules), len(wantJumps))
+			}
+			for i, want := range wantJumps {
+				rule := rules[i]
+				if comment, _ := userdata.GetString(rule.UserData, userdata.TypeComment); comment != want.comment {
+					t.Errorf("forward rule %d = %q, want %q", i, comment, want.comment)
 				}
-				delete(wantJumps, comment)
 				meta, ok := rule.Exprs[0].(*expr.Meta)
 				if !ok || meta.Key != want.metaKey {
-					t.Errorf("rule %q: first expr = %v, want meta key %v", comment, rule.Exprs[0], want.metaKey)
+					t.Errorf("rule %q: first expr = %v, want meta key %v", want.comment, rule.Exprs[0], want.metaKey)
 				}
 				lookup, ok := rule.Exprs[1].(*expr.Lookup)
 				if !ok || lookup.SetName != podInterfacesName {
-					t.Errorf("rule %q: second expr = %v, want lookup on %q", comment, rule.Exprs[1], podInterfacesName)
+					t.Errorf("rule %q: second expr = %v, want lookup on %q", want.comment, rule.Exprs[1], podInterfacesName)
 				}
 				verdict, ok := rule.Exprs[len(rule.Exprs)-1].(*expr.Verdict)
 				if !ok || verdict.Kind != expr.VerdictJump || verdict.Chain != want.chain {
-					t.Errorf("rule %q: last expr = %v, want jump to %q", comment, rule.Exprs[len(rule.Exprs)-1], want.chain)
+					t.Errorf("rule %q: last expr = %v, want jump to %q", want.comment, rule.Exprs[len(rule.Exprs)-1], want.chain)
 				}
-			}
-			for comment := range wantJumps {
-				t.Errorf("missing rule %q in forward chain", comment)
 			}
 		})
 	}

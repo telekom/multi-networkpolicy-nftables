@@ -194,6 +194,12 @@ Notes:
   multi-homed pods that route between their own interfaces, enabling it makes
   that routed traffic subject to network policies as well, which may drop
   traffic that was previously unfiltered.
+* A packet that enters and leaves on pod interfaces, as in such a routing pod,
+  is checked against ingress policy first and egress policy second. An accept
+  in `multi-ingress-common` ends that evaluation: a packet from an
+  `--allow-src-prefix` source is accepted without checking egress policy. The
+  other accepts there (replies of allowed connections, neighbour discovery,
+  `--accept-icmp`, `--accept-icmpv6`) are accepted in both directions anyway.
 * Kata's `tcfilter` networking model is **not** supported: TC `mirred redirect`
   takes the packet before netfilter, so no nftables hook in the pod network
   namespace sees the traffic.
