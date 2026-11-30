@@ -67,10 +67,10 @@ teardown_file() {
 	disable_forward_filtering
 
 	# The rollout's shutdown cleanup removed all tables. Wait until the new
-	# daemon has applied the policy again, then the forward chain must be gone.
+	# daemon has applied the policy again; the forward chain must stay gone.
 	wait_for_nft_rules "test-forward-filtering" "pod-router" "testnetwork-policy-forward-1"
-	run kubectl -n test-forward-filtering exec pod-router -- sh -c "nft list ruleset | grep -q 'hook forward'"
-	[ "$status" -ne "0" ]
+	run wait_for_nft_rule_absent "test-forward-filtering" "pod-router" "hook forward"
+	[ "$status" -eq "0" ]
 
 	# Without the forward hook the routing pod no longer enforces the policy.
 	run retry_until_allow 30 kubectl -n test-forward-filtering exec pod-client-b -- \
