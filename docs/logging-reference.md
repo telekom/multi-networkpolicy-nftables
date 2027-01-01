@@ -85,12 +85,12 @@ Every log call of `cmd/` and `pkg/`, by level, with the meaning of its format ar
 | error | `failed to clean legacy daemon-owned tables for pod (%s/%s): %v` | pod namespace, pod name, error | tenant-pii | tenant-user |
 | error | `failed to close CRI connection: %v` | error | none | none |
 | error | `failed to close nftables for pod (%s/%s): %v` | pod namespace, pod name, error | tenant-pii | tenant-user |
-| error | `failed to delete daemon-owned legacy rule %q from chain %q in table %q: %v` | rule comment, chain, table, error | tenant-pii | tenant-user |
 | error | `failed to delete rule %q in chain %q: %v` | rule comment (policy name), chain, error | tenant-pii | tenant-user |
 | error | `failed to delete unhashable rule %q in chain %q: %v` | rule comment (policy name), chain, error | tenant-pii | tenant-user |
 | error | `failed to get pod info for %s/%s: %v` | pod namespace, pod name, error (can repeat network status with addresses) | customer-data | end-customer |
 | error | `failed to get pod network annotation: %v` | error (can repeat the network-status annotation with addresses) | customer-data | end-customer |
 | error | `failed to get pod(%s/%s) network status: %v` | pod namespace, pod name, error (can repeat addresses) | customer-data | end-customer |
+| error | `failed to remove rules for %s/%s: %v` | pod namespace, pod name, error | tenant-pii | tenant-user |
 | error | `Health server exited with error: %v` | error | none | none |
 | error | `Health server shutdown error: %v` | error | none | none |
 | error | `manager stopped during shutdown with error, running post-shutdown cleanup: %v` | error | none | none |
@@ -112,6 +112,7 @@ Every log call of `cmd/` and `pkg/`, by level, with the meaning of its format ar
 | info | `flush-cleanup %s/%s: no managed tables found, nothing to clean` | pod namespace, pod name | tenant-pii | tenant-user |
 | info | `Health server listening on %s` | listen address of the health server | none | none |
 | info | `hostname: %v` | node name | none | none |
+| info | `Manager stopped, keeping the rules in the pods` |  | none | none |
 | info | `Manager stopped, running post-shutdown cleanup` |  | none | none |
 | info | `No kubeconfig specified. Falling back to in-cluster config.` |  | none | none |
 | info | `Starting manager for node %s` | node name | none | none |
@@ -119,6 +120,7 @@ Every log call of `cmd/` and `pkg/`, by level, with the meaning of its format ar
 | V(1) | `pod:%s/%s %s/%s` | pod namespace, pod name, local node name, pod node name | tenant-pii | tenant-user |
 | V(2) | `preserving daemon-owned legacy chain %q in table %q because it still contains foreign rules` | chain, table | tenant-pii | tenant-user |
 | V(2) | `preserving daemon-owned legacy chain %q in table %q because remaining rules still reference it` | chain, table | tenant-pii | tenant-user |
+| V(2) | `preserving daemon-owned legacy chain %q in table %q because a verdict map still references it` | chain, table | tenant-pii | tenant-user |
 | V(2) | `removing daemon-owned legacy chain %q from table %q` | chain, table | tenant-pii | tenant-user |
 | V(2) | `removing daemon-owned legacy rule %q from chain %q in table %q` | rule comment, chain, table | tenant-pii | tenant-user |
 | V(2) | `removing daemon-owned legacy set %q from table %q` | set, table | tenant-pii | tenant-user |

@@ -2090,6 +2090,179 @@ func TestCleanupLegacyTables(t *testing.T) {
 	}
 }
 
+// legacyRule is a rule of v0.4.1: its comment and, if any, its jump and its set.
+type legacyRule struct{ chain, comment, jump, set string }
+
+// TestCleanupLegacyTablesOfV041 builds the objects of v0.4.1 with their real
+// names, for a stop with and without the last sync, which removes the policies.
+// Objects of others stay, also with similar names.
+func TestCleanupLegacyTablesOfV041(t *testing.T) {
+	// Names longer than 31 characters, v0.4.1 hashed them.
+	const (
+		policyName   = "test-daemon-restart/test-multinetwork-policy-daemon-restart-1"
+		fullName     = "multi-ingress-test-daemon-restart-test-multinetwork-policy-daemon-restart-1"
+		hashedPolicy = "d9c0fe32"
+		hashedPorts  = "a2a37a0a"
+		hashedPeers  = "24c9ac63"
+		hashedExcept = "28de8e11" // multi-egress-a-b-peers-0_peer_ipblock_except_ipv4_daddrs_0
+		hashedCIDR   = "c6fe0dc7" // multi-egress-a-b-peers-0_peer_ipblock_ipv4_daddrs_0
+	)
+	common := []legacyRule{
+		{"input", "input-interface-filter", ingressChain, podInterfacesName},
+		{"output", "output-interface-filter", egressChain, podInterfacesName},
+		{ingressChain, "common-ingress-chain", "multi-ingress-common", ""},
+		{egressChain, "common-egress-chain", "multi-egress-common", ""},
+		{"multi-ingress-common", "allow-ipv6-ndp-discovery", "", "ndp_set"},
+		{"multi-ingress-common", "common rule:common_ipv4_saddrs", "", "common_ipv4_saddrs"},
+		{"multi-ingress-common", allowConntrackRuleName, "", ""},
+		{"multi-egress-common", "allow-ipv6-ndp-discovery", "", "ndp_set"},
+		{"multi-egress-common", allowConntrackRuleName, "", ""},
+	}
+	policies := []legacyRule{
+		// hashed names, and no pod matches the peers
+		{ingressChain, "policy:" + policyName + ", name:multi-ingress, net-attach-def:default/macvlan1, interface:net1, cni:macvlan, jump:" + hashedPolicy, hashedPolicy, ""},
+		{ingressChain, "policy:" + policyName + ", check mark 0x30000", "", ""},
+		{hashedPolicy, "policy:" + policyName + ", name:" + fullName + " ingress:0: reset", "", ""},
+		{hashedPolicy, "policy:" + policyName + ", name:" + fullName + ", jump:" + hashedPorts, hashedPorts, ""},
+		{hashedPorts, "policy:" + policyName + ", name:" + fullName + "-ports-0, no ports skipped accept all", "", ""},
+		{hashedPolicy, "policy:" + policyName + ", name:" + fullName + ", jump:" + hashedPeers, hashedPeers, ""},
+		{hashedPolicy, "policy:" + policyName + ", name:" + fullName + " ingress:0 return", "", ""},
+		{ingressChain, "drop-remaining", "", ""},
+		// short names
+		{egressChain, "policy:a/b, name:multi-egress, net-attach-def:a/n, interface:net1, cni:macvlan, jump:multi-egress-a-b", "multi-egress-a-b", ""},
+		{egressChain, "policy:a/b, check mark 0x30000", "", ""},
+		{"multi-egress-a-b", "policy:b, name:multi-egress-a-b ingress:0: reset", "", ""},
+		{"multi-egress-a-b", "policy:a/b, name:multi-egress-a-b, jump:multi-egress-a-b-ports-0", "multi-egress-a-b-ports-0", ""},
+		{"multi-egress-a-b-ports-0", "policy:a/b, name:multi-egress-a-b-ports-0, set:multi_egress_a_b_ports_0_tcp", "", "multi_egress_a_b_ports_0_tcp"},
+		{"multi-egress-a-b", "policy:a/b, name:multi-egress-a-b, jump:multi-egress-a-b-peers-0", "multi-egress-a-b-peers-0", ""},
+		{"multi-egress-a-b-peers-0", "policy:a/b, name:multi-egress-a-b-peers-0, cidr:10.0.0.0/8, deny", "", hashedExcept},
+		{"multi-egress-a-b-peers-0", "policy:a/b, name:multi-egress-a-b-peers-0, cidr:10.0.0.0/8, accept", "", hashedCIDR},
+		{"multi-egress-a-b", "policy:a/b, name:multi-egress-a-b ingress:0 return", "", ""},
+		// a policy that allows nothing has an empty chain
+		{egressChain, "policy:a/deny, name:multi-egress, net-attach-def:a/n, interface:net1, cni:macvlan, jump:multi-egress-a-deny", "multi-egress-a-deny", ""},
+		{egressChain, "drop-remaining", "", ""},
+	}
+	foreign := []legacyRule{
+		{"input", "other program", "other", "other_set"},
+		{"multi-ingress-other", "other program", "", "ffffffff"},
+		// the name in the comment is not the name of the chain
+		{"eeeeeeee", "policy:a/b, name:multi-ingress-a-b, set:dddddddd", "", "dddddddd"},
+	}
+
+	for name, rules := range map[string][]legacyRule{
+		"after the last sync":   common,
+		"without the last sync": append(slices.Clone(common), policies...),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, newNS := nftest.OpenSystemConn(t, true, DEBUG)
+			defer nftest.CleanupSystemConn(t, newNS, DEBUG)
+			defer c.CloseLasting()
+			c.FlushRuleset()
+			defer c.FlushRuleset()
+			filter := c.AddTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: legacyFilterTableName})
+			nat := c.AddTable(&nftables.Table{Family: nftables.TableFamilyINet, Name: legacyNatTableName})
+			c.AddChain(&nftables.Chain{Name: "input", Table: filter, Type: nftables.ChainTypeFilter, Hooknum: nftables.ChainHookInput, Priority: nftables.ChainPriorityFilter})
+			c.AddChain(&nftables.Chain{Name: "output", Table: filter, Type: nftables.ChainTypeFilter, Hooknum: nftables.ChainHookOutput, Priority: nftables.ChainPriorityFilter})
+			c.AddChain(&nftables.Chain{Name: "prerouting", Table: nat, Type: nftables.ChainTypeNAT, Hooknum: nftables.ChainHookPrerouting, Priority: nftables.ChainPriorityNATDest})
+
+			rules := append(slices.Clone(rules), foreign...)
+			known := map[string]bool{"input": true, "output": true, "": true}
+			addSet := func(table *nftables.Table, name, comment string) {
+				if err := c.AddSet(&nftables.Set{Table: table, Name: name, KeyType: nftables.TypeInetService, Comment: comment}, nil); err != nil {
+					t.Fatalf("AddSet(%s): %v", name, err)
+				}
+			}
+			addSet(filter, podInterfacesName, "Pod interfaces")
+			addSet(nat, podInterfacesName, "Pod interfaces NAT")
+			known["set "+podInterfacesName] = true
+			for _, r := range rules {
+				for _, chain := range []string{r.chain, r.jump} {
+					if !known[chain] {
+						known[chain] = true
+						c.AddChain(&nftables.Chain{Name: chain, Table: filter})
+					}
+				}
+				if r.set != "" && !known["set "+r.set] {
+					known["set "+r.set] = true
+					addSet(filter, r.set, "")
+				}
+			}
+			if err := c.Flush(); err != nil {
+				t.Fatalf("add chains and sets: %v", err)
+			}
+			lookup := func(set string) []expr.Any {
+				return []expr.Any{
+					&expr.Payload{DestRegister: 1, Base: expr.PayloadBaseTransportHeader, Offset: 2, Len: 2},
+					&expr.Lookup{SourceRegister: 1, SetName: set},
+				}
+			}
+			for _, r := range rules {
+				exprs := []expr.Any{&expr.Counter{}}
+				if r.set != "" {
+					exprs = append(lookup(r.set), exprs...)
+				}
+				if r.jump != "" {
+					exprs = append(exprs, &expr.Verdict{Kind: expr.VerdictJump, Chain: r.jump})
+				}
+				c.AddRule(&nftables.Rule{Table: filter, Chain: &nftables.Chain{Name: r.chain}, UserData: userDataComment(r.comment), Exprs: exprs})
+			}
+			c.AddRule(&nftables.Rule{Table: nat, Chain: &nftables.Chain{Name: "prerouting"}, UserData: userDataComment(natFilterRuleComment), Exprs: append(lookup(podInterfacesName), &expr.Verdict{Kind: expr.VerdictReturn})})
+			// The map of another program uses a chain of the older version.
+			if err := c.AddSet(&nftables.Set{Table: filter, Name: "other_map", IsMap: true, KeyType: nftables.TypeInetService, DataType: nftables.TypeVerdict}, []nftables.SetElement{
+				{Key: []byte{0, 80}, VerdictData: &expr.Verdict{Kind: expr.VerdictJump, Chain: egressChain}},
+				{Key: []byte{0, 81}, VerdictData: &expr.Verdict{Kind: expr.VerdictAccept}},
+			}); err != nil {
+				t.Fatalf("AddSet(other_map): %v", err)
+			}
+			if err := c.Flush(); err != nil {
+				t.Fatalf("add rules: %v", err)
+			}
+
+			if err := CleanupLegacyTables(c); err != nil {
+				t.Fatalf("CleanupLegacyTables() error = %v", err)
+			}
+
+			got := []string{}
+			chains, err := c.ListChainsOfTableFamily(nftables.TableFamilyINet)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, chain := range chains {
+				got = append(got, "chain "+chain.Name)
+				chainRules, err := c.GetRules(chain.Table, chain)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, rule := range chainRules {
+					comment, _ := userdata.GetString(rule.UserData, userdata.TypeComment)
+					got = append(got, "rule "+chain.Name+" "+comment)
+				}
+			}
+			for _, table := range []*nftables.Table{filter, nat} {
+				sets, err := c.GetSets(table)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, set := range sets {
+					got = append(got, "set "+set.Name)
+				}
+			}
+			want := []string{"chain input", "chain output", "chain prerouting", "chain other", "set other_set", "chain " + egressChain, "set other_map"}
+			for _, r := range foreign {
+				want = append(want, "rule "+r.chain+" "+r.comment)
+				if r.chain != "input" {
+					want = append(want, "chain "+r.chain, "set "+r.set)
+				}
+			}
+			slices.Sort(got)
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Errorf("objects after the cleanup:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+		})
+	}
+}
+
 func TestRuleEqualHandlesShortAndUnknownRules(t *testing.T) {
 	chain := &nftables.Chain{Name: ingressChain}
 	table := &nftables.Table{Name: FilterTableName}

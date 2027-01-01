@@ -18,6 +18,7 @@ spec:
             - -v=10
             - --health-port=8081
             - --health-bind-address=127.0.0.1
+            - --cleanup-on-shutdown
           securityContext:
             privileged: true
             capabilities:

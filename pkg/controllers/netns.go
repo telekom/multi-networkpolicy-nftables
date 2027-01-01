@@ -106,6 +106,9 @@ func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.Runtim
 	var statuses []netdefv1.NetworkStatus
 	var netnsPath string
 	var netifs []InterfaceInfo
+	onlyUnhandled := false
+	statusKnown := false
+	handledInterfacesComplete := false
 	// get network information only if the pod is ready
 	if IsMultiNetworkpolicyTarget(pod) {
 		networks, err := netdefutils.ParsePodNetworkAnnotation(pod)
@@ -117,7 +120,10 @@ func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.Runtim
 		// parse networkStatus
 		statuses, err = netdefutils.GetNetworkStatus(pod)
 		if err != nil {
+			statuses = nil // the list can be incomplete, so the networks are not known
 			klog.Errorf("failed to get pod(%s/%s) network status: %v", pod.Namespace, pod.Name, err)
+		} else {
+			statusKnown = true
 		}
 
 		klog.V(1).Infof("pod:%s/%s %s/%s", pod.Namespace, pod.Name, hostname, pod.Spec.NodeName)
@@ -147,6 +153,19 @@ func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.Runtim
 		}
 		klog.V(6).Infof("netdef->pluginMap: %v", networkPluginsMap)
 
+		// Known only if the annotation and the status list the same networks
+		// and each of them has a plugin type.
+		onlyUnhandled = statusKnown && len(networkPluginsMap) > 0
+		handledSelected := make(map[types.NamespacedName]bool)
+		for namespacedName, pluginType := range networkPluginsMap {
+			onlyUnhandled = onlyUnhandled && pluginType != "" && !slices.Contains(networkPlugins, pluginType)
+			if slices.Contains(networkPlugins, pluginType) {
+				handledSelected[namespacedName] = true
+			}
+		}
+		attached := make(map[types.NamespacedName]bool)
+		attachedWithInterface := make(map[types.NamespacedName]bool)
+
 		// match it with
 		for _, s := range statuses {
 			var netNamespace, netName string
@@ -159,6 +178,14 @@ func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.Runtim
 				netName = s.Name
 			}
 			namespacedName := types.NamespacedName{Namespace: netNamespace, Name: netName}
+			if _, selected := networkPluginsMap[namespacedName]; selected {
+				attached[namespacedName] = true
+				if s.Interface != "" {
+					attachedWithInterface[namespacedName] = true
+				}
+			} else if !s.Default {
+				onlyUnhandled = false
+			}
 
 			for _, pluginName := range networkPlugins {
 				if networkPluginsMap[namespacedName] == pluginName {
@@ -169,6 +196,16 @@ func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.Runtim
 						IPs:           parseInterfaceIPs(s.IPs),
 					})
 				}
+			}
+		}
+
+		onlyUnhandled = onlyUnhandled && len(attached) == len(networkPluginsMap)
+
+		handledInterfacesComplete = statusKnown
+		for namespacedName := range handledSelected {
+			if !attachedWithInterface[namespacedName] {
+				handledInterfacesComplete = false
+				break
 			}
 		}
 
@@ -196,5 +233,8 @@ func NewPodInfoFromPod(ctx context.Context, pod *corev1.Pod, criClient pb.Runtim
 		NetNSPath:     netnsPath,
 		NodeName:      pod.Spec.NodeName,
 		Interfaces:    netifs,
+
+		OnlyUnhandledNetworks:     onlyUnhandled,
+		HandledInterfacesComplete: handledInterfacesComplete,
 	}, nil
 }

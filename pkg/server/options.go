@@ -54,6 +54,8 @@ type Options struct {
 	// healthBindAddress is the IP address the health HTTP server binds to.
 	// Defaults to "" (all interfaces); set to "127.0.0.1" to restrict to loopback.
 	healthBindAddress string
+	// CleanupOnShutdown removes all rules from the pods of the node when the controller stops.
+	CleanupOnShutdown bool
 	// logLevel and logFormat set the klog verbosity and output format, see logging.go.
 	logLevel  string
 	logFormat string
@@ -97,6 +99,7 @@ func (o *Options) AddFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&o.allowDstPrefixText, "allow-dst-prefix", "", "Accept destination IP prefix list, comma separated CIDRs (e.g. \"fe80::/10,ff00::/8\")")
 	fs.IntVar(&o.healthPort, "health-port", 0, "TCP port for the health HTTP server (0 to disable, 1-65535 to enable).")
 	fs.StringVar(&o.healthBindAddress, "health-bind-address", "", "IP address the health HTTP server binds to (empty = all interfaces, 127.0.0.1 = loopback only).")
+	fs.BoolVar(&o.CleanupOnShutdown, "cleanup-on-shutdown", false, "Remove all rules from the pods of the node when the controller stops. Use it only before an uninstall.")
 	fs.StringVar(&o.logLevel, "log-level", "", "Log level: debug, info, warn or error (klog -v=4, 2, 0, 0). Overrides -v. If empty, -v applies.")
 	fs.StringVar(&o.logFormat, "log-format", "text", "Log format: text or json.")
 	fs.AddGoFlagSet(flag.CommandLine)

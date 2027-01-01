@@ -7,10 +7,12 @@ import (
 	"strings"
 	"testing"
 
+	netdefv1 "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/apis/k8s.cni.cncf.io/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	pb "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
@@ -194,6 +196,140 @@ func TestNewPodInfoFromPodResolvesOnlyExactLocalNode(t *testing.T) {
 			}
 			if (info.NetNSPath != "") != (tt.wantCalls == 1) {
 				t.Fatalf("unexpected netns path %q for node %q", info.NetNSPath, tt.nodeName)
+			}
+		})
+	}
+}
+
+type pluginTypes map[string]string
+
+func (p pluginTypes) GetPluginType(_ context.Context, name types.NamespacedName) (string, error) {
+	return p[name.Name], nil
+}
+
+func TestNewPodInfoFromPodOnlyUnhandledNetworks(t *testing.T) {
+	status := func(names ...string) string {
+		s := `[{"name":"default-net","interface":"eth0","default":true}`
+		for i, name := range names {
+			s += fmt.Sprintf(`,{"name":"ns-a/%s","interface":"net%d"}`, name, i+1)
+		}
+		return s + "]"
+	}
+	for _, tt := range []struct {
+		name, networks, status string
+		want                   bool
+	}{
+		{"only unhandled networks", "sriov", status("sriov"), true},
+		{"the same unhandled network twice", "sriov,sriov", status("sriov", "sriov"), true},
+		{"no annotation", "", status("macvlan"), false},
+		{"annotation that cannot be parsed", "[{", status("macvlan"), false},
+		{"handled network missing in the status", "sriov,macvlan", status("sriov"), false},
+		{"unhandled network missing in the status", "sriov,bridge", status("sriov"), false},
+		{"status with a network that is not selected", "sriov", status("sriov", "macvlan"), false},
+		{"status with only the default network", "sriov", status(), false},
+		{"no status", "sriov", "", false},
+		{"status that cannot be parsed", "sriov", "[{", false},
+		{"status that can be parsed only in part", "sriov", `[{"name":"ns-a/sriov","interface":123}]`, false},
+		{"network without a plugin type", "sriov,untyped", status("sriov", "untyped"), false},
+		{"handled network", "sriov,macvlan", status("sriov", "macvlan"), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := podWithContainerStatuses(nil)
+			pod.Annotations = map[string]string{}
+			if tt.networks != "" {
+				pod.Annotations[netdefv1.NetworkAttachmentAnnot] = tt.networks
+			}
+			if tt.status != "" {
+				pod.Annotations[netdefv1.NetworkStatusAnnot] = tt.status
+			}
+			info, err := NewPodInfoFromPod(context.Background(), pod, nil, "", []string{"macvlan"},
+				pluginTypes{"sriov": "sriov", "bridge": "bridge", "macvlan": "macvlan", "untyped": ""})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.OnlyUnhandledNetworks != tt.want {
+				t.Errorf("OnlyUnhandledNetworks = %t, want %t", info.OnlyUnhandledNetworks, tt.want)
+			}
+		})
+	}
+}
+
+// TestNewPodInfoFromPodIgnoresPartOfStatus checks that a status that can be
+// parsed only in part gives no interfaces, so that the tables of the pod stay.
+func TestNewPodInfoFromPodIgnoresPartOfStatus(t *testing.T) {
+	pod := podWithContainerStatuses(nil)
+	pod.Annotations = map[string]string{
+		netdefv1.NetworkAttachmentAnnot: "macvlan,bridge",
+		netdefv1.NetworkStatusAnnot:     `[{"name":"ns-a/macvlan","interface":"net1"},{"name":"ns-a/bridge","interface":123}]`,
+	}
+	info, err := NewPodInfoFromPod(context.Background(), pod, nil, "", []string{"macvlan", "bridge"}, pluginTypes{"macvlan": "macvlan", "bridge": "bridge"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Interfaces) != 0 || info.OnlyUnhandledNetworks || info.HandledInterfacesComplete {
+		t.Errorf("Interfaces = %v, OnlyUnhandledNetworks = %t, HandledInterfacesComplete = %t, want none, false and false",
+			info.Interfaces, info.OnlyUnhandledNetworks, info.HandledInterfacesComplete)
+	}
+}
+
+func TestNewPodInfoFromPodHandledInterfacesCompleteness(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		networks     string
+		status       string
+		handled      []string
+		wantCount    int
+		wantComplete bool
+	}{
+		{
+			name:     "all handled networks listed with interfaces",
+			networks: "macvlan,bridge", status: `[{"name":"ns-a/macvlan","interface":"net1"},{"name":"ns-a/bridge","interface":"net2"}]`,
+			handled: []string{"macvlan", "bridge"}, wantCount: 2, wantComplete: true,
+		},
+		{
+			name:     "one handled network missing from status",
+			networks: "macvlan,bridge", status: `[{"name":"ns-a/macvlan","interface":"net1"}]`,
+			handled: []string{"macvlan", "bridge"}, wantCount: 1, wantComplete: false,
+		},
+		{
+			name:     "handled network without interface name",
+			networks: "macvlan", status: `[{"name":"ns-a/macvlan"}]`,
+			handled: []string{"macvlan"}, wantCount: 1, wantComplete: false,
+		},
+		{
+			name:     "unhandled network missing from status",
+			networks: "macvlan,sriov", status: `[{"name":"ns-a/macvlan","interface":"net1"}]`,
+			handled: []string{"macvlan"}, wantCount: 1, wantComplete: true,
+		},
+		{
+			name:     "status cannot be parsed",
+			networks: "macvlan,bridge", status: `[{"name":"ns-a/macvlan","interface":"net1"},{"name":"ns-a/bridge","interface":123}]`,
+			handled: []string{"macvlan", "bridge"}, wantCount: 0, wantComplete: false,
+		},
+		{
+			name:     "no status annotation",
+			networks: "macvlan", status: ``,
+			handled: []string{"macvlan"}, wantCount: 0, wantComplete: false,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pod := podWithContainerStatuses(nil)
+			pod.Annotations = map[string]string{
+				netdefv1.NetworkAttachmentAnnot: tt.networks,
+			}
+			if tt.status != "" {
+				pod.Annotations[netdefv1.NetworkStatusAnnot] = tt.status
+			}
+			info, err := NewPodInfoFromPod(context.Background(), pod, nil, "", tt.handled,
+				pluginTypes{"macvlan": "macvlan", "bridge": "bridge", "sriov": "sriov"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(info.Interfaces) != tt.wantCount {
+				t.Errorf("len(Interfaces) = %d, want %d (%#v)", len(info.Interfaces), tt.wantCount, info.Interfaces)
+			}
+			if info.HandledInterfacesComplete != tt.wantComplete {
+				t.Errorf("HandledInterfacesComplete = %t, want %t", info.HandledInterfacesComplete, tt.wantComplete)
 			}
 		})
 	}

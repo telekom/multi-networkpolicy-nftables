@@ -115,3 +115,11 @@ func TestStartManagerAndCleanupReturnsCleanupErrorAfterNormalStop(t *testing.T) 
 		t.Fatalf("startManagerAndCleanup() error = %v, want cleanup error", err)
 	}
 }
+
+func TestStartManagerAndCleanupKeepsRulesWithoutCleanup(t *testing.T) {
+	for _, startErr := range []error{nil, errors.New("stopped")} {
+		if err := startManagerAndCleanup(context.Background(), &fakeManagerStarter{startErr: startErr}, time.Second, nil); !errors.Is(err, startErr) {
+			t.Errorf("startManagerAndCleanup() error = %v, want %v", err, startErr)
+		}
+	}
+}
