@@ -2,10 +2,12 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -212,7 +214,7 @@ func TestReconcile_PodWithNoPolicy(t *testing.T) {
 				return []*corev1.Pod{pod}, nil
 			},
 			getPodInfoFunc: func(*corev1.Pod) (*controllers.PodInfo, error) {
-				return &controllers.PodInfo{Name: pod.Name, Namespace: pod.Namespace, NodeName: nodeName, Interfaces: []controllers.InterfaceInfo{testInterface()}}, nil
+				return &controllers.PodInfo{Name: pod.Name, Namespace: pod.Namespace, NodeName: nodeName, Interfaces: []controllers.InterfaceInfo{testInterface()}, HandledInterfacesComplete: true}, nil
 			},
 		},
 		ApplyRulesForPodFunc: func(_ context.Context, _ controllers.PolicyDeps, _ controllers.CommonRuleConfig, policyMap controllers.PolicyMap, gotPod *corev1.Pod, _ *controllers.PodInfo, _ string) error {
@@ -276,6 +278,181 @@ func TestReconcile_RunningPodWithNoInterfacesDoesNotRequeue(t *testing.T) {
 	}
 }
 
+// The first apply to a pod rebuilds its tables. A pod whose networks are not
+// handled (any more) loses its rules once, but not before its status is there.
+func TestReconcile_RebuildsAndRemovesOncePerPod(t *testing.T) {
+	namespace, nodeName := testScope(t)
+	pod := newPod(namespace, "pod", nodeName, nil)
+	seedObjects(t, newNamespace(namespace, nil), newNode(nodeName), pod)
+	pod.Status.Phase = corev1.PodRunning
+	if err := testClient.Status().Update(context.Background(), pod); err != nil {
+		t.Fatalf("Status().Update() error = %v", err)
+	}
+
+	info := controllers.PodInfo{Name: pod.Name, Namespace: pod.Namespace, NodeName: nodeName}
+	var calls []string
+	var applyErr error
+	flushed := true
+	r := &NodeReconciler{
+		NodeName: nodeName,
+		Client:   testClient,
+		PolicyDeps: &mockPolicyDeps{getPodInfoFunc: func(*corev1.Pod) (*controllers.PodInfo, error) {
+			podInfo := info
+			return &podInfo, nil
+		}},
+		ApplyRulesForPodFunc: func(_ context.Context, _ controllers.PolicyDeps, _ controllers.CommonRuleConfig, _ controllers.PolicyMap, _ *corev1.Pod, podInfo *controllers.PodInfo, _ string) error {
+			calls = append(calls, fmt.Sprintf("apply rebuild=%t", podInfo.Rebuild))
+			podInfo.Rebuild = podInfo.Rebuild && !flushed
+			return applyErr
+		},
+		RemoveRulesForPodFunc: func(context.Context, *corev1.Pod) error {
+			calls = append(calls, "remove")
+			return applyErr
+		},
+	}
+	steps := []struct {
+		name    string
+		handled bool
+		unknown bool
+		flushed bool
+		err     error
+		want    []string
+	}{
+		{name: "networks not known", unknown: true, want: nil},
+		{name: "not handled, fails", err: errors.New("x"), want: []string{"remove"}},
+		{name: "not handled", want: []string{"remove"}},
+		{name: "not handled, again", want: nil},
+		{name: "handled, fails before the flush", handled: true, err: errors.New("x"), want: []string{"apply rebuild=true"}},
+		{name: "handled, fails after the flush", handled: true, flushed: true, err: errors.New("x"), want: []string{"apply rebuild=true"}},
+		{name: "handled", handled: true, flushed: true, want: []string{"apply rebuild=false"}},
+		{name: "networks no longer known", unknown: true, want: nil},
+		{name: "no longer handled", want: []string{"remove"}},
+		{name: "no longer handled, again", want: nil},
+	}
+	for _, step := range steps {
+		calls, applyErr, flushed = nil, step.err, step.flushed
+		info.OnlyUnhandledNetworks, info.Interfaces = !step.handled && !step.unknown, nil
+		info.HandledInterfacesComplete = step.handled
+		if step.handled {
+			info.Interfaces = []controllers.InterfaceInfo{{InterfaceName: "net1"}}
+		}
+		_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: nodeName}})
+		if wantErr := step.err != nil; (err != nil) != wantErr {
+			t.Errorf("%s: Reconcile() error = %v, want error: %t", step.name, err, wantErr)
+		}
+		if !slices.Equal(calls, step.want) {
+			t.Errorf("%s: calls = %q, want %q", step.name, calls, step.want)
+		}
+	}
+}
+
+// A partial network status must not replace the retained tables on the first
+// apply or drop rules for interfaces it does not list yet.
+func TestReconcile_DefersReplacementUntilHandledInterfacesComplete(t *testing.T) {
+	namespace, nodeName := "defer-partial-ns", "defer-partial-node"
+	pod := newPod(namespace, "pod-incomplete", nodeName, nil)
+	seedObjects(t, newNamespace(namespace, nil), newNode(nodeName), pod)
+	setPodRunning(t, pod)
+
+	info := controllers.PodInfo{
+		Name:                      pod.Name,
+		Namespace:                 pod.Namespace,
+		NodeName:                  nodeName,
+		Interfaces:                []controllers.InterfaceInfo{testInterface()},
+		HandledInterfacesComplete: false,
+	}
+	var calls []string
+	r := &NodeReconciler{
+		NodeName: nodeName,
+		Client:   testClient,
+		PolicyDeps: &mockPolicyDeps{getPodInfoFunc: func(*corev1.Pod) (*controllers.PodInfo, error) {
+			podInfo := info
+			return &podInfo, nil
+		}},
+		ApplyRulesForPodFunc: func(_ context.Context, _ controllers.PolicyDeps, _ controllers.CommonRuleConfig, _ controllers.PolicyMap, _ *corev1.Pod, podInfo *controllers.PodInfo, _ string) error {
+			calls = append(calls, fmt.Sprintf("apply rebuild=%t", podInfo.Rebuild))
+			return nil
+		},
+		RemoveRulesForPodFunc: func(context.Context, *corev1.Pod) error {
+			calls = append(calls, "remove")
+			return nil
+		},
+	}
+	reconcilePod := func() error {
+		_, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Name: nodeName}})
+		return err
+	}
+
+	if err := reconcilePod(); err != nil {
+		t.Fatalf("first reconcile with partial status: %v", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("first reconcile with partial status called %q, want no table change", calls)
+	}
+
+	info.HandledInterfacesComplete = true
+	if err := reconcilePod(); err != nil {
+		t.Fatalf("reconcile after status is complete: %v", err)
+	}
+	if !slices.Equal(calls, []string{"apply rebuild=true"}) {
+		t.Fatalf("reconcile after status is complete called %q, want first apply with rebuild", calls)
+	}
+
+	calls = nil
+	info.HandledInterfacesComplete = false
+	if err := reconcilePod(); err != nil {
+		t.Fatalf("reconcile after status becomes partial: %v", err)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("reconcile with partial status called %q, want no table change", calls)
+	}
+
+	info.HandledInterfacesComplete = true
+	if err := reconcilePod(); err != nil {
+		t.Fatalf("reconcile after status is complete again: %v", err)
+	}
+	if !slices.Equal(calls, []string{"apply rebuild=false"}) {
+		t.Fatalf("reconcile after status is complete again called %q, want an update", calls)
+	}
+}
+
+func TestResolvePluginType(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		config     string
+		want       string
+		wantErrSub string
+	}{
+		{name: "single plugin", config: `{"cniVersion":"0.3.1","type":"bridge"}`, want: "bridge"},
+		{name: "plugin list", config: `{"cniVersion":"0.3.1","plugins":[{"type":"macvlan"}]}`, want: "macvlan"},
+		{name: "plugin list with empty plugin", config: `{"cniVersion":"0.3.1","plugins":[{}]}`, wantErrSub: "plugin type is empty"},
+		{name: "plugin list with empty type", config: `{"cniVersion":"0.3.1","plugins":[{"type":""}]}`, wantErrSub: "plugin type is empty"},
+		{name: "single plugin with empty type", config: `{"cniVersion":"0.3.1","type":""}`, wantErrSub: "plugin type is empty"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			namespace, _ := testScope(t)
+			nad := &netdefv1.NetworkAttachmentDefinition{
+				ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: "net"},
+				Spec:       netdefv1.NetworkAttachmentDefinitionSpec{Config: tt.config},
+			}
+			seedObjects(t, newNamespace(namespace, nil), nad)
+			got, err := resolvePluginType(context.Background(), testClient, types.NamespacedName{Namespace: namespace, Name: nad.Name})
+			if tt.wantErrSub != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErrSub) {
+					t.Fatalf("resolvePluginType() error = %v, want containing %q", err, tt.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolvePluginType() error = %v", err)
+			}
+			if got != tt.want {
+				t.Fatalf("resolvePluginType() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestReconcile_PodWithMatchingPolicy(t *testing.T) {
 	namespace, nodeName := testScope(t)
 	pod := newPod(namespace, "pod-with-policy", nodeName, map[string]string{"app": "selected"})
@@ -300,7 +477,7 @@ func TestReconcile_PodWithMatchingPolicy(t *testing.T) {
 				return &controllers.NamespaceInfo{Name: namespace}, nil
 			},
 			getPodInfoFunc: func(*corev1.Pod) (*controllers.PodInfo, error) {
-				return &controllers.PodInfo{Name: pod.Name, Namespace: pod.Namespace, NodeName: nodeName, Interfaces: []controllers.InterfaceInfo{testInterface()}}, nil
+				return &controllers.PodInfo{Name: pod.Name, Namespace: pod.Namespace, NodeName: nodeName, Interfaces: []controllers.InterfaceInfo{testInterface()}, HandledInterfacesComplete: true}, nil
 			},
 		},
 		ApplyRulesForPodFunc: func(_ context.Context, _ controllers.PolicyDeps, _ controllers.CommonRuleConfig, policyMap controllers.PolicyMap, gotPod *corev1.Pod, _ *controllers.PodInfo, _ string) error {
@@ -351,6 +528,7 @@ func TestReconcile_RequeuesWhenApplyRulesFails(t *testing.T) {
 						NetattachName: "net1",
 						InterfaceName: "net1",
 					}},
+					HandledInterfacesComplete: true,
 				}, nil
 			},
 		},
@@ -424,7 +602,7 @@ func TestReconcile_NamespaceSelector(t *testing.T) {
 				return &controllers.NamespaceInfo{Name: namespace, Labels: namespaceLabels}, nil
 			},
 			getPodInfoFunc: func(*corev1.Pod) (*controllers.PodInfo, error) {
-				return &controllers.PodInfo{Name: pod.Name, Namespace: pod.Namespace, NodeName: nodeName, Interfaces: []controllers.InterfaceInfo{testInterface()}}, nil
+				return &controllers.PodInfo{Name: pod.Name, Namespace: pod.Namespace, NodeName: nodeName, Interfaces: []controllers.InterfaceInfo{testInterface()}, HandledInterfacesComplete: true}, nil
 			},
 		},
 		ApplyRulesForPodFunc: func(_ context.Context, _ controllers.PolicyDeps, _ controllers.CommonRuleConfig, policyMap controllers.PolicyMap, gotPod *corev1.Pod, _ *controllers.PodInfo, _ string) error {

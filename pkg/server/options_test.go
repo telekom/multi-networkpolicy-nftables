@@ -150,7 +150,9 @@ func TestBuildReconcilerConfigCarriesOptions(t *testing.T) {
 	}
 }
 
-func TestAddFlagsAcceptsDeprecatedIptablesStateFlagNoop(t *testing.T) {
+// AddFlags works only once per process, because klog registers its flags
+// globally. So this test checks everything that needs the registered flags.
+func TestAddFlags(t *testing.T) {
 	opts := NewOptions()
 	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -161,6 +163,14 @@ func TestAddFlagsAcceptsDeprecatedIptablesStateFlagNoop(t *testing.T) {
 		"--container-runtime-endpoint=/run/crio/crio.sock",
 	}); err != nil {
 		t.Fatalf("Parse() error = %v", err)
+	}
+
+	// The rules must stay in the pods unless the flag is set.
+	if opts.CleanupOnShutdown {
+		t.Error("CleanupOnShutdown = true without --cleanup-on-shutdown")
+	}
+	if err := fs.Parse([]string{"--cleanup-on-shutdown"}); err != nil || !opts.CleanupOnShutdown {
+		t.Errorf("CleanupOnShutdown = %v, Parse() error = %v with the flag, want true", opts.CleanupOnShutdown, err)
 	}
 
 	flag := fs.Lookup("pod-iptables")

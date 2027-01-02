@@ -196,17 +196,24 @@ func run(opts *server.Options) error {
 		return fmt.Errorf("setup reconciler: %w", err)
 	}
 
-	directClient, err := client.New(restCfg, client.Options{Scheme: scheme})
-	if err != nil {
-		return fmt.Errorf("create direct client for cleanup: %w", err)
+	// Without --cleanup-on-shutdown the rules stay in the pods, and the first
+	// reconcile of the next controller brings them up to date.
+	var cleanup func(context.Context) error
+	if opts.CleanupOnShutdown {
+		directClient, err := client.New(restCfg, client.Options{Scheme: scheme})
+		if err != nil {
+			return fmt.Errorf("create direct client for cleanup: %w", err)
+		}
+		cleanup = func(cleanupCtx context.Context) error {
+			return controller.CleanupOnShutdown(cleanupCtx, reconciler, directClient)
+		}
 	}
 
 	klog.Infof("Starting manager for node %s", cfg.NodeName)
-	return startManagerAndCleanup(ctx, mgr, 45*time.Second, func(cleanupCtx context.Context) error {
-		return controller.CleanupOnShutdown(cleanupCtx, reconciler, directClient)
-	})
+	return startManagerAndCleanup(ctx, mgr, 45*time.Second, cleanup)
 }
 
+// startManagerAndCleanup runs the manager until it stops, and then cleanup if it is not nil.
 func startManagerAndCleanup(
 	ctx context.Context,
 	mgr managerStarter,
@@ -214,6 +221,10 @@ func startManagerAndCleanup(
 	cleanup func(context.Context) error,
 ) error {
 	startErr := mgr.Start(ctx)
+	if cleanup == nil {
+		klog.Info("Manager stopped, keeping the rules in the pods")
+		return startErr
+	}
 	if startErr != nil && ctx.Err() == nil {
 		klog.Errorf("manager stopped with error, skipping post-shutdown cleanup: %v", startErr)
 		return startErr

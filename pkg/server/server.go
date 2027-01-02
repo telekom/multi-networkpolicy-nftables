@@ -18,6 +18,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -92,6 +93,7 @@ func CompareInternalPolicy(a, b internalPolicy) int {
 }
 
 // ApplyPolicyRulesForPodAndFamily applies nftables rules for the given pod using the provided deps and config.
+// With podInfo.Rebuild, it replaces the own tables in one batch and then clears the field.
 func ApplyPolicyRulesForPodAndFamily(ctx context.Context, deps controllers.PolicyDeps, cfg controllers.CommonRuleConfig, policyMap controllers.PolicyMap, pod *v1.Pod, podInfo *controllers.PodInfo, nft *nftables.Conn) error {
 	klog.V(4).Infof("Generate rules for Pod: [%s]\n", podNamespacedName(pod))
 
@@ -195,12 +197,20 @@ func ApplyPolicyRulesForPodAndFamily(ctx context.Context, deps controllers.Polic
 	if err := nftState.nft.Flush(); err != nil {
 		return fmt.Errorf("nft flush failed for pod [%s]: %w", podNamespacedName(pod), err)
 	}
+	podInfo.Rebuild = false
 
+	errs := nftState.invalidEntries
 	if err := nftState.cleanup(); err != nil {
-		return fmt.Errorf("failed to cleanup nft: %w", err)
+		errs = append(errs, fmt.Errorf("failed to cleanup nft: %w", err))
 	}
 
-	return nil
+	// Only now: the tables of older versions stay until the new ones are in place.
+	// An error here must not keep old rules in the current tables.
+	if err := CleanupLegacyTables(nft); err != nil {
+		errs = append(errs, err)
+	}
+
+	return errors.Join(errs...)
 }
 
 func podNamespacedName(o *v1.Pod) string {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -41,7 +43,13 @@ type NodeReconciler struct {
 	ContainerRuntimeEndpoint string
 	criMu                    sync.Mutex
 
-	ApplyRulesForPodFunc func(context.Context, controllers.PolicyDeps, controllers.CommonRuleConfig, controllers.PolicyMap, *corev1.Pod, *controllers.PodInfo, string) error
+	ApplyRulesForPodFunc  func(context.Context, controllers.PolicyDeps, controllers.CommonRuleConfig, controllers.PolicyMap, *corev1.Pod, *controllers.PodInfo, string) error
+	RemoveRulesForPodFunc func(context.Context, *corev1.Pod) error
+
+	// synced holds the pods whose tables this process has built (true) or
+	// removed (false). Tables of other pods can come from an earlier process.
+	// Only Reconcile uses it, and the controller runs one Reconcile at a time.
+	synced map[types.UID]bool
 }
 
 // CleanupOnShutdown removes policy rules for pods on the local node.
@@ -85,6 +93,12 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return ctrl.Result{}, fmt.Errorf("list pods for node %s: %w", r.NodeName, err)
 	}
 	deps := r.policyDeps()
+	if r.synced == nil {
+		r.synced = map[types.UID]bool{}
+	}
+	maps.DeleteFunc(r.synced, func(uid types.UID, _ bool) bool {
+		return !slices.ContainsFunc(podList.Items, func(pod corev1.Pod) bool { return pod.UID == uid })
+	})
 	retryNeeded := false
 	var retryErrs []error
 	for i := range podList.Items {
@@ -102,10 +116,31 @@ func (r *NodeReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		}
 		if podInfo == nil || len(podInfo.Interfaces) == 0 {
 			klog.V(4).Infof("pod %s/%s has no relevant interfaces, skipping", pod.Namespace, pod.Name)
+			// The pod can have rules from before, for example when --network-plugins
+			// has changed. Keep the tables if the networks of the pod are not known.
+			if built, known := r.synced[pod.UID]; podInfo != nil && podInfo.OnlyUnhandledNetworks && (built || !known) {
+				if err := r.removeRulesForPod(ctx, pod); err != nil {
+					klog.Errorf("failed to remove rules for %s/%s: %v", pod.Namespace, pod.Name, err)
+					retryNeeded = true
+					retryErrs = append(retryErrs, fmt.Errorf("remove rules for %s/%s: %w", pod.Namespace, pod.Name, err))
+					continue
+				}
+				r.synced[pod.UID] = false
+			}
 			continue
 		}
 
-		if err := r.applyRulesForPod(ctx, deps, r.CommonCfg, policyMap, pod, podInfo, r.HostPrefix); err != nil {
+		if !podInfo.HandledInterfacesComplete {
+			klog.V(4).Infof("handled interfaces of pod %s/%s are incomplete, preserving existing tables", pod.Namespace, pod.Name)
+			continue
+		}
+
+		podInfo.Rebuild = !r.synced[pod.UID]
+		err = r.applyRulesForPod(ctx, deps, r.CommonCfg, policyMap, pod, podInfo, r.HostPrefix)
+		if err == nil || !podInfo.Rebuild {
+			r.synced[pod.UID] = true
+		}
+		if err != nil {
 			klog.Errorf("failed to apply rules for %s/%s: %v", pod.Namespace, pod.Name, err)
 			retryNeeded = true
 			retryErrs = append(retryErrs, fmt.Errorf("apply rules for %s/%s: %w", pod.Namespace, pod.Name, err))
@@ -133,6 +168,24 @@ func (r *NodeReconciler) applyRulesForPod(ctx context.Context, deps controllers.
 		return r.ApplyRulesForPodFunc(ctx, deps, cfg, policyMap, pod, podInfo, hostPrefix)
 	}
 	return applyRulesForPod(ctx, deps, cfg, policyMap, pod, podInfo, hostPrefix)
+}
+
+func (r *NodeReconciler) removeRulesForPod(ctx context.Context, pod *corev1.Pod) error {
+	if r.RemoveRulesForPodFunc != nil {
+		return r.RemoveRulesForPodFunc(ctx, pod)
+	}
+	criClient, err := r.criRuntimeClient(ctx)
+	if err != nil {
+		return err
+	}
+	netnsPath, err := controllers.GetPodNetNSPathWithContext(ctx, criClient, pod)
+	if err != nil {
+		return fmt.Errorf("resolve pod network namespace: %w", err)
+	}
+	if netnsPath == "" {
+		return fmt.Errorf("resolve pod network namespace: empty netns path")
+	}
+	return flushRulesForPod(pod.Namespace, pod.Name, netnsPath, r.HostPrefix)
 }
 
 // ListPods returns pods matching the provided label selector.
@@ -235,6 +288,9 @@ func resolvePluginType(ctx context.Context, cl client.Client, namespacedName typ
 	netconfList := &cnitypes.NetConfList{}
 	listErr := json.Unmarshal(confBytes, netconfList)
 	if listErr == nil && len(netconfList.Plugins) > 0 {
+		if netconfList.Plugins[0].Type == "" {
+			return "", fmt.Errorf("parse CNI config for network attachment %s: plugin type is empty", namespacedName)
+		}
 		return netconfList.Plugins[0].Type, nil
 	}
 

@@ -35,6 +35,7 @@ multi-networkpolicy-nftables runs as a DaemonSet on each Kubernetes node. It wat
 2. On each sync cycle, it determines which pods are affected by which policies.
 3. For each affected pod, it enters the pod's network namespace and applies nftables rules that enforce the specified ingress/egress policies.
 4. When policies are removed, the corresponding nftables rules are cleaned up automatically.
+5. The rules stay in the pods when the daemon stops, so they also apply during a restart or an update. To remove them before an uninstall, see [Restart, update and removal](docs/configurations.md#restart-update-and-removal).
 
 ![Multi NetworkPolicy Overview](docs/images/multi-networkpolicy-overview.png)
 

@@ -23,11 +23,13 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
 	"math"
 	"net"
 	"net/netip"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +39,7 @@ import (
 	"github.com/google/nftables/expr"
 	"github.com/google/nftables/userdata"
 	multiv1beta1 "github.com/k8snetworkplumbingwg/multi-networkpolicy/pkg/apis/k8s.cni.cncf.io/v1beta1"
+	"github.com/mdlayher/netlink"
 	"github.com/telekom/multi-networkpolicy-nftables/pkg/controllers"
 	"go4.org/netipx"
 	"golang.org/x/net/ipv6"
@@ -84,6 +87,11 @@ type nftState struct {
 	// deletedRules holds the rules deleted in the pending batch, which the
 	// kernel still lists until the batch is flushed.
 	deletedRules map[ruleHandle]bool
+	// rebuild is set when the pending batch deletes the own tables first. What
+	// the kernel still lists then does not count as existing.
+	rebuild bool
+	// invalidEntries holds the errors of the policy entries that were skipped.
+	invalidEntries []error
 }
 
 type ruleHandle struct {
@@ -211,12 +219,17 @@ func bootstrapNetfilterChains(nftState *nftState) error {
 	return nil
 }
 
-func addTable(nft *nftables.Conn, table *nftables.Table) (*nftables.Table, error) {
+// addTable returns the table and creates it if it does not exist. With rebuild,
+// it deletes an existing table and creates it again in the same batch.
+func addTable(nft *nftables.Conn, table *nftables.Table, rebuild bool) (*nftables.Table, error) {
 	t, err := nft.ListTableOfFamily(table.Name, table.Family)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("failed to check existence of table %q: %w", table.Name, err)
 	} else if err != nil && errors.Is(err, os.ErrNotExist) {
 		klog.V(8).Infof("adding table %q", table.Name)
+		t = nft.AddTable(table)
+	} else if rebuild {
+		nft.DelTable(t)
 		t = nft.AddTable(table)
 	}
 
@@ -255,101 +268,204 @@ var legacyDaemonSetComments = map[string]bool{
 
 // CleanupLegacyTables removes only daemon-owned objects that older daemon
 // versions created in generic "filter" and "nat" inet tables. It must not
-// delete the shared tables themselves.
+// delete the shared tables themselves. All objects go in one batch, so that
+// an error does not leave a part that can no longer be assigned.
 func CleanupLegacyTables(nft *nftables.Conn) error {
-	legacyNames := map[string]bool{
-		legacyFilterTableName: true,
-		legacyNatTableName:    true,
-	}
-
 	allTables, err := nft.ListTablesOfFamily(nftables.TableFamilyINet)
 	if err != nil {
 		return fmt.Errorf("cleanup legacy tables: list inet tables: %w", err)
 	}
+	allChains, err := nft.ListChainsOfTableFamily(nftables.TableFamilyINet)
+	if err != nil {
+		return fmt.Errorf("cleanup legacy tables: list chains: %w", err)
+	}
 
 	for _, table := range allTables {
-		if !legacyNames[table.Name] {
+		if table.Name != legacyFilterTableName && table.Name != legacyNatTableName {
 			continue
 		}
+		if err := cleanupLegacyTable(nft, table, allChains); err != nil {
+			return err
+		}
+	}
+	if err := nft.Flush(); err != nil {
+		return fmt.Errorf("cleanup legacy tables: flush: %w", err)
+	}
+	return nil
+}
 
-		chains, err := nft.ListChainsOfTableFamily(nftables.TableFamilyINet)
+func cleanupLegacyTable(nft *nftables.Conn, table *nftables.Table, allChains []*nftables.Chain) error {
+	var chains []*nftables.Chain
+	rules := map[string][]*nftables.Rule{}
+	for _, chain := range allChains {
+		if chain.Table.Name != table.Name {
+			continue
+		}
+		chainRules, err := nft.GetRules(table, chain)
 		if err != nil {
-			return fmt.Errorf("cleanup legacy tables: list chains for table %q: %w", table.Name, err)
+			return fmt.Errorf("cleanup legacy tables: list rules for chain %q in table %q: %w", chain.Name, table.Name, err)
 		}
+		chains = append(chains, chain)
+		rules[chain.Name] = chainRules
+	}
+	sets, err := nft.GetSets(table)
+	if err != nil {
+		return fmt.Errorf("cleanup legacy tables: list sets for table %q: %w", table.Name, err)
+	}
 
-		for _, chain := range chains {
-			if chain.Table.Name != table.Name || !legacyDaemonBaseChainNames[chain.Name] {
+	owned := legacyDaemonChains(rules)
+	var kept, removed []*nftables.Rule
+	hasKept := map[string]bool{}
+	lookups := map[string]bool{}
+	for _, chain := range chains {
+		for _, rule := range rules[chain.Name] {
+			remove := legacyDaemonBaseChainNames[chain.Name] && legacyDaemonRule(rule) ||
+				owned[chain.Name] && legacyDaemonChainRule(rule)
+			if !remove {
+				kept = append(kept, rule)
+				hasKept[chain.Name] = true
 				continue
 			}
-			rules, err := nft.GetRules(table, chain)
-			if err != nil {
-				return fmt.Errorf("cleanup legacy tables: list rules for chain %q in table %q: %w", chain.Name, table.Name, err)
-			}
-			deletedBaseRules := false
-			for _, rule := range rules {
-				if !legacyDaemonRule(rule) {
-					continue
-				}
-				comment, _ := userdata.GetString(rule.UserData, userdata.TypeComment)
-				klog.V(2).Infof("removing daemon-owned legacy rule %q from chain %q in table %q", comment, chain.Name, table.Name)
-				if err := nft.DelRule(rule); err != nil {
-					klog.Errorf("failed to delete daemon-owned legacy rule %q from chain %q in table %q: %v", comment, chain.Name, table.Name, err)
-					continue
-				}
-				deletedBaseRules = true
-			}
-			if deletedBaseRules {
-				if err := nft.Flush(); err != nil {
-					return fmt.Errorf("cleanup legacy tables: flush daemon-owned rule deletes for chain %q in table %q: %w", chain.Name, table.Name, err)
-				}
-			}
-		}
-
-		flushed := false
-		for _, chain := range chains {
-			if chain.Table.Name != table.Name || !legacyDaemonChainNames[chain.Name] {
-				continue
-			}
-			hasRemainingRules, err := cleanupLegacyDaemonChainRules(nft, table, chain)
-			if err != nil {
-				return err
-			}
-			referenced, err := legacyChainReferenced(nft, table, chain.Name)
-			if err != nil {
-				return err
-			}
-			if referenced {
-				klog.V(2).Infof("preserving daemon-owned legacy chain %q in table %q because remaining rules still reference it", chain.Name, table.Name)
-				continue
-			}
-			if hasRemainingRules {
-				klog.V(2).Infof("preserving daemon-owned legacy chain %q in table %q because it still contains foreign rules", chain.Name, table.Name)
-				continue
-			}
-			klog.V(2).Infof("removing daemon-owned legacy chain %q from table %q", chain.Name, table.Name)
-			nft.DelChain(chain)
-			flushed = true
-		}
-
-		sets, err := nft.GetSets(table)
-		if err != nil {
-			return fmt.Errorf("cleanup legacy tables: list sets for table %q: %w", table.Name, err)
-		}
-		for _, set := range sets {
-			if !legacyDaemonSet(set) {
-				continue
-			}
-			klog.V(2).Infof("removing daemon-owned legacy set %q from table %q", set.Name, table.Name)
-			nft.DelSet(set)
-			flushed = true
-		}
-		if flushed {
-			if err := nft.Flush(); err != nil {
-				return fmt.Errorf("cleanup legacy tables: flush: %w", err)
+			removed = append(removed, rule)
+			for _, name := range ruleLookups(rule) {
+				lookups[name] = true
 			}
 		}
 	}
+
+	// Classify the sets before inspecting the surviving verdict maps. A map
+	// that is removed in this batch cannot keep a chain alive.
+	var survivingSets, removedSets []*nftables.Set
+	for _, set := range sets {
+		// pod_interfaces has a comment that tells its owner, the other sets are
+		// known by the rules that use them.
+		if !legacyDaemonSet(set) && (set.Name == podInterfacesName || set.Anonymous || !lookups[set.Name]) {
+			survivingSets = append(survivingSets, set)
+			continue
+		}
+		if slices.ContainsFunc(kept, func(rule *nftables.Rule) bool { return slices.Contains(ruleLookups(rule), set.Name) }) {
+			survivingSets = append(survivingSets, set)
+			continue
+		}
+		removedSets = append(removedSets, set)
+	}
+	mapTargets, err := verdictMapTargets(nft, survivingSets)
+	if err != nil {
+		return fmt.Errorf("cleanup legacy tables: table %q: %w", table.Name, err)
+	}
+
+	for _, rule := range removed {
+		comment, _ := userdata.GetString(rule.UserData, userdata.TypeComment)
+		klog.V(2).Infof("removing daemon-owned legacy rule %q from chain %q in table %q", comment, rule.Chain.Name, table.Name)
+		if err := nft.DelRule(rule); err != nil {
+			return fmt.Errorf("cleanup legacy tables: delete daemon-owned rule from chain %q in table %q: %w", rule.Chain.Name, table.Name, err)
+		}
+	}
+
+	for _, chain := range chains {
+		if !owned[chain.Name] {
+			continue
+		}
+		if slices.ContainsFunc(kept, func(rule *nftables.Rule) bool { return ruleReferencesChain(rule, chain.Name) }) {
+			klog.V(2).Infof("preserving daemon-owned legacy chain %q in table %q because remaining rules still reference it", chain.Name, table.Name)
+			continue
+		}
+		if mapTargets[chain.Name] {
+			klog.V(2).Infof("preserving daemon-owned legacy chain %q in table %q because a verdict map still references it", chain.Name, table.Name)
+			continue
+		}
+		if hasKept[chain.Name] {
+			klog.V(2).Infof("preserving daemon-owned legacy chain %q in table %q because it still contains foreign rules", chain.Name, table.Name)
+			continue
+		}
+		klog.V(2).Infof("removing daemon-owned legacy chain %q from table %q", chain.Name, table.Name)
+		nft.DelChain(chain)
+	}
+
+	for _, set := range removedSets {
+		klog.V(2).Infof("removing daemon-owned legacy set %q from table %q", set.Name, table.Name)
+		nft.DelSet(set)
+	}
 	return nil
+}
+
+// legacyPolicyRule matches the comment of a rule in a policy, ports or peers
+// chain of older versions. It starts with the policy and the full chain name.
+var legacyPolicyRule = regexp.MustCompile(`^policy:[^,]+, name:(multi-(?:in|e)gress-[^, ]+)[, ]`)
+
+// legacyDaemonChains returns the names of the chains that older versions
+// created: the fixed ones, those whose rules carry their name, and the targets
+// of the jumps in them, which can be empty.
+func legacyDaemonChains(rules map[string][]*nftables.Rule) map[string]bool {
+	owned := maps.Clone(legacyDaemonChainNames)
+	for chain, chainRules := range rules {
+		for _, rule := range chainRules {
+			comment, _ := userdata.GetString(rule.UserData, userdata.TypeComment)
+			if m := legacyPolicyRule.FindStringSubmatch(comment); m != nil && legacyChainName(m[1]) == chain {
+				owned[chain] = true
+			}
+		}
+	}
+	for chain := range maps.Clone(owned) {
+		for _, rule := range rules[chain] {
+			comment, _ := userdata.GetString(rule.UserData, userdata.TypeComment)
+			_, target, found := strings.Cut(comment, ", jump:")
+			if found && legacyDaemonChainRule(rule) && ruleReferencesChain(rule, target) {
+				owned[target] = true
+			}
+		}
+	}
+	return owned
+}
+
+// legacyChainName returns the chain name that v0.4.1 used: it hashed long names.
+func legacyChainName(name string) string {
+	if len(name) <= 31 {
+		return name
+	}
+	hashed, err := hash(name)
+	if err != nil {
+		return ""
+	}
+	return hashed
+}
+
+// verdictMapTargets returns the chains that the verdict maps jump to. Older
+// versions did not create such maps, so they belong to other programs.
+func verdictMapTargets(nft *nftables.Conn, sets []*nftables.Set) (map[string]bool, error) {
+	targets := map[string]bool{}
+	for _, set := range sets {
+		if !set.IsMap || set.DataType.Name != nftables.TypeVerdict.Name {
+			continue
+		}
+		elements, err := nft.GetSetElements(set)
+		if err != nil {
+			return nil, fmt.Errorf("list elements of map %q: %w", set.Name, err)
+		}
+		for _, element := range elements {
+			// The library returns the verdict as raw attributes in Val.
+			attrs, err := netlink.UnmarshalAttributes(element.Val)
+			if err != nil {
+				return nil, fmt.Errorf("decode verdict in map %q: %w", set.Name, err)
+			}
+			for _, attr := range attrs {
+				if attr.Type == unix.NFTA_VERDICT_CHAIN {
+					targets[string(bytes.TrimRight(attr.Data, "\x00"))] = true
+				}
+			}
+		}
+	}
+	return targets, nil
+}
+
+func ruleLookups(rule *nftables.Rule) []string {
+	var names []string
+	for _, e := range rule.Exprs {
+		if lookup, ok := e.(*expr.Lookup); ok {
+			names = append(names, lookup.SetName)
+		}
+	}
+	return names
 }
 
 func legacyDaemonRule(rule *nftables.Rule) bool {
@@ -359,37 +475,6 @@ func legacyDaemonRule(rule *nftables.Rule) bool {
 
 func legacyDaemonSet(set *nftables.Set) bool {
 	return set.Name == podInterfacesName && legacyDaemonSetComments[set.Comment]
-}
-
-func cleanupLegacyDaemonChainRules(nft *nftables.Conn, table *nftables.Table, chain *nftables.Chain) (bool, error) {
-	rules, err := nft.GetRules(table, chain)
-	if err != nil {
-		return false, fmt.Errorf("cleanup legacy tables: list rules for daemon chain %q in table %q: %w", chain.Name, table.Name, err)
-	}
-
-	deleted := false
-	for _, rule := range rules {
-		if !legacyDaemonChainRule(rule) {
-			continue
-		}
-		comment, _ := userdata.GetString(rule.UserData, userdata.TypeComment)
-		klog.V(2).Infof("removing daemon-owned legacy rule %q from chain %q in table %q", comment, chain.Name, table.Name)
-		if err := nft.DelRule(rule); err != nil {
-			return false, fmt.Errorf("cleanup legacy tables: delete daemon-owned rule from chain %q in table %q: %w", chain.Name, table.Name, err)
-		}
-		deleted = true
-	}
-	if deleted {
-		if err := nft.Flush(); err != nil {
-			return false, fmt.Errorf("cleanup legacy tables: flush daemon-owned rule deletes for chain %q in table %q: %w", chain.Name, table.Name, err)
-		}
-		rules, err = nft.GetRules(table, chain)
-		if err != nil {
-			return false, fmt.Errorf("cleanup legacy tables: list remaining rules for daemon chain %q in table %q: %w", chain.Name, table.Name, err)
-		}
-	}
-
-	return len(rules) > 0, nil
 }
 
 func legacyDaemonChainRule(rule *nftables.Rule) bool {
@@ -412,28 +497,6 @@ func legacyDaemonChainRule(rule *nftables.Rule) bool {
 		strings.HasPrefix(comment, "allow_icmp_")
 }
 
-func legacyChainReferenced(nft *nftables.Conn, table *nftables.Table, chainName string) (bool, error) {
-	chains, err := nft.ListChainsOfTableFamily(table.Family)
-	if err != nil {
-		return false, fmt.Errorf("cleanup legacy tables: list chains for table %q: %w", table.Name, err)
-	}
-	for _, chain := range chains {
-		if chain.Table.Name != table.Name {
-			continue
-		}
-		rules, err := nft.GetRules(table, chain)
-		if err != nil {
-			return false, fmt.Errorf("cleanup legacy tables: list rules for chain %q in table %q: %w", chain.Name, table.Name, err)
-		}
-		for _, rule := range rules {
-			if ruleReferencesChain(rule, chainName) {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
-}
-
 func ruleReferencesChain(rule *nftables.Rule, chainName string) bool {
 	for i := len(rule.Exprs) - 1; i >= 0; i-- {
 		verdict, ok := rule.Exprs[i].(*expr.Verdict)
@@ -452,14 +515,10 @@ func bootstrapNetfilterRules(nft *nftables.Conn, podInfo *controllers.PodInfo) (
 		return nil, fmt.Errorf("podInfo or podInfo.Interfaces is nil/empty")
 	}
 
-	if err := CleanupLegacyTables(nft); err != nil {
-		return nil, err
-	}
-
 	filterTable, err := addTable(nft, &nftables.Table{
 		Family: nftables.TableFamilyINet,
 		Name:   FilterTableName,
-	})
+	}, podInfo.Rebuild)
 	if err != nil {
 		return nil, fmt.Errorf("failed to add table: %w", err)
 	}
@@ -467,7 +526,7 @@ func bootstrapNetfilterRules(nft *nftables.Conn, podInfo *controllers.PodInfo) (
 	natTable, err := addTable(nft, &nftables.Table{
 		Family: nftables.TableFamilyINet,
 		Name:   NatTableName,
-	})
+	}, podInfo.Rebuild)
 	if err != nil {
 		return nil, fmt.Errorf("failed to add table: %w", err)
 	}
@@ -480,6 +539,8 @@ func bootstrapNetfilterRules(nft *nftables.Conn, podInfo *controllers.PodInfo) (
 		rules:  make(map[string]*nftables.Rule),
 		sets:   make(map[string]*nftables.Set),
 		chains: make(map[string]*nftables.Chain),
+
+		rebuild: podInfo.Rebuild,
 	}
 
 	if err := bootstrapNetfilterChains(nftState); err != nil {
@@ -751,12 +812,19 @@ func (n *nftState) updateSet(set *nftables.Set, elements []nftables.SetElement) 
 			return fmt.Errorf("failed to hash set name %q: %w", set.Name, err)
 		}
 	}
-	existingSet, err := n.nft.GetSetByName(set.Table, set.Name)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("failed to get set: %w", err)
+	var existingSet *nftables.Set
+	if !n.rebuild {
+		var err error
+		existingSet, err = n.nft.GetSetByName(set.Table, set.Name)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("failed to get set: %w", err)
+		}
+		if err != nil {
+			existingSet = nil
+		}
 	}
 
-	exists := err == nil && existingSet != nil
+	exists := existingSet != nil
 
 	if exists && existingSet.Constant {
 		return n.replaceConstantSet(existingSet, set, elements)
@@ -1812,6 +1880,9 @@ func (n *nftState) applyPolicyPeersRules(ctx context.Context, deps controllers.P
 }
 
 func (n *nftState) findRule(rule *nftables.Rule) (*nftables.Rule, error) {
+	if n.rebuild {
+		return nil, nil
+	}
 	rules, err := n.nft.GetRules(rule.Table, rule.Chain)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list rules in table %q, chain %q: %w", rule.Table.Name, rule.Chain.Name, err)
@@ -2076,6 +2147,44 @@ func (n *nftState) applyPolicyPortsRules(chainName string, chain *nftables.Chain
 	return nil
 }
 
+// validateEntry checks an ingress or egress entry of a policy before any of its
+// rules is added. It finds the errors that only an edit of the policy can solve.
+func validateEntry(ports []multiv1beta1.MultiNetworkPolicyPort, peers []multiv1beta1.MultiNetworkPolicyPeer) error {
+	for _, port := range ports {
+		if _, err := validatePortSpec(port); err != nil {
+			return err
+		}
+	}
+	for index, peer := range peers {
+		switch {
+		case peer.IPBlock != nil:
+			if _, _, err := getPrefixesAsSetInterval(append([]string{peer.IPBlock.CIDR}, peer.IPBlock.Except...)); err != nil {
+				return fmt.Errorf("peer %d: %w", index, err)
+			}
+		case peer.PodSelector != nil || peer.NamespaceSelector != nil:
+			// A nil selector is valid here.
+			for _, selector := range []*metav1.LabelSelector{peer.PodSelector, peer.NamespaceSelector} {
+				if _, err := metav1.LabelSelectorAsSelector(selector); err != nil {
+					return fmt.Errorf("peer %d: %w", index, err)
+				}
+			}
+		default:
+			return fmt.Errorf("unknown peer rule at index %d: %+v", index, peer)
+		}
+	}
+	return nil
+}
+
+// skipInvalidEntry reports whether an entry is not valid, and keeps its error.
+// The policy still applies: the entry allows nothing.
+func (n *nftState) skipInvalidEntry(direction string, policy *multiv1beta1.MultiNetworkPolicy, index int, ports []multiv1beta1.MultiNetworkPolicyPort, peers []multiv1beta1.MultiNetworkPolicyPeer) bool {
+	err := validateEntry(ports, peers)
+	if err != nil {
+		n.invalidEntries = append(n.invalidEntries, fmt.Errorf("failed to apply pod %s rules for policy %q: entry %d is not valid and allows nothing: %w", direction, policyNamespacedName(policy), index, err))
+	}
+	return err != nil
+}
+
 func (n *nftState) applyPodRules(ctx context.Context, deps controllers.PolicyDeps, _ controllers.CommonRuleConfig, chain *nftables.Chain, podInfo *controllers.PodInfo, policy *multiv1beta1.MultiNetworkPolicy, policyNetworks []string) (bool, error) {
 	// add chain inet filter <chainName>-<idx>
 	entryChainName := chain.Name
@@ -2104,6 +2213,9 @@ func (n *nftState) applyPodRules(ctx context.Context, deps controllers.PolicyDep
 
 	if isIngressChain(policyChainName) {
 		for index, ingress := range policy.Spec.Ingress {
+			if n.skipInvalidEntry("ingress", policy, index, ingress.Ports, ingress.From) {
+				continue
+			}
 			if err := n.applyMarkReset(policyChainName, policyChain, policyNamespacedName(policy), index); err != nil {
 				return newRules, fmt.Errorf("failed to apply ingress mark reset for policy %q: %w", policyNamespacedName(policy), err)
 			}
@@ -2119,6 +2231,9 @@ func (n *nftState) applyPodRules(ctx context.Context, deps controllers.PolicyDep
 		}
 	} else {
 		for index, egress := range policy.Spec.Egress {
+			if n.skipInvalidEntry("egress", policy, index, egress.Ports, egress.To) {
+				continue
+			}
 			if err := n.applyMarkReset(policyChainName, policyChain, policy.Name, index); err != nil {
 				return newRules, fmt.Errorf("failed to apply egress mark reset for policy %q: %w", policyNamespacedName(policy), err)
 			}
@@ -2145,7 +2260,11 @@ func (n *nftState) addChain(chain *nftables.Chain) (*nftables.Chain, error) {
 		}
 
 	}
-	existingChain, err := n.nft.ListChain(chain.Table, chain.Name)
+	var existingChain *nftables.Chain
+	var err error
+	if !n.rebuild {
+		existingChain, err = n.nft.ListChain(chain.Table, chain.Name)
+	}
 	var c *nftables.Chain
 	if (err != nil && errors.Is(err, os.ErrNotExist)) || existingChain == nil {
 		klog.V(8).Infof("adding chain %q", chain.Name)

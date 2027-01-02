@@ -94,6 +94,7 @@ spec:
         - -v=10
         - --health-port=8081
         - --health-bind-address=127.0.0.1
+        - --cleanup-on-shutdown
         command:
         - /usr/bin/multi-networkpolicy-nftables
         image: localhost:5000/multi-networkpolicy-nftables:e2e

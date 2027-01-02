@@ -85,6 +85,17 @@ type PodInfo struct {
 	NetworkStatus []netdefv1.NetworkStatus
 	NodeName      string
 	Interfaces    []InterfaceInfo
+	// OnlyUnhandledNetworks is true if the networks of the pod are known and
+	// none of them has a plugin type that is handled.
+	OnlyUnhandledNetworks bool
+	// HandledInterfacesComplete is true if the network status was parsed
+	// successfully and lists every selected network that has a handled plugin
+	// type with an interface name. Only then do Interfaces cover all handled
+	// networks of the pod.
+	HandledInterfacesComplete bool
+	// Rebuild asks for new tables instead of an update of the existing ones.
+	// The apply clears it when the new tables are in place.
+	Rebuild bool
 }
 
 // CheckPolicyNetwork checks whether given pod is target or not,
